@@ -16,6 +16,7 @@ test-init: ## The init on scratch repos: files, idempotence, edits kept
 	bash test/init_test.sh
 
 test-tools: ## lead_status.py, run_action.sh, needs_lead.py, quiet.sh, claude-agents.sh, usage tools
+	python3 -B -m unittest discover -s test -p 'test_*.py'
 	bash test/tools_test.sh
 	bash test/lead_status_test.sh
 	bash test/needs_lead_test.sh

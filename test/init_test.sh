@@ -474,4 +474,50 @@ else
   echo "skip: jq is not installed, the branch-delete tip test was not run"
 fi
 
+# 17. The optional settings (0.5.0): off, nothing of them is written; on, each adds its rule and
+# its agent sentence; off again, they go. The designer tier is a fourth agent file, written only
+# while `designer` is on and never deleted by the init.
+opt=$(make_repo)
+trap 'rm -rf "$repo" "$repo-wt" "${dry:-}" "$opt"' EXIT
+oinit() { python3 "$INIT" --repo "$opt" --owner Sam --slug demo "$@"; }
+oinit >/dev/null
+sect0=$(cat "$opt/CLAUDE.md"); eng=$(cat "$opt/.claude/agents/demo-engineer.md")
+check "optional off: no gate rule" "$(grep -c 'open PRs, again only below' "$opt/CLAUDE.md")" 0
+check "optional off: no review-bot rule" "$(grep -c 'Batch work into bigger PRs' "$opt/CLAUDE.md")" 0
+check "optional off: no tracker rule" "$(grep -c 'One tracker item per agent session' "$opt/CLAUDE.md")" 0
+check "optional off: no designer file" "$(test -e "$opt/.claude/agents/demo-designer.md" && echo yes || echo no)" no
+check "optional off: no tracker sentence" "$(grep -c 'tracker key' "$opt/.claude/agents/demo-engineer.md")" 0
+check "optional off: no placeholder left" "$(grep -c '{{' "$opt/CLAUDE.md" "$opt"/.claude/agents/*.md | grep -vc ':0$')" 0
+check "optional off: no empty-rule blank lines" "$(awk 'prev=="" && $0=="" {n++} {prev=$0} END {print n+0}' "$opt/CLAUDE.md")" 0
+check "wakeOn default: the lead's job log" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["wakeOn"])' "$opt/.claude/foreman.json")" "[{'path': 'tmp/logs/lead-jobs.log', 'pattern': '^DONE |^FAILED '}]"
+contains "rules: owner contract" "$sect0" "The lead messages Sam only for three things:"
+contains "rules: keep every slot full" "$sect0" "**Keep every slot full:** ready briefs stay at or above the agent limit"
+contains "rules: builds are background sessions" "$sect0" "**Builds run as background sessions, never as in-process sub-agents**"
+contains "rules: never wait for a scheduled run" "$sect0" "**Never wait for a scheduled run.**"
+contains "rules: Opus is named" "$sect0" "**Opus is named with its reason:**"
+contains "agents: tools list" "$eng" "tools: Bash, Read, Edit, Write, SendMessage, ToolSearch, TaskStop, Monitor, Skill, EnterWorktree"
+contains "checker: cron tools" "$(cat "$opt/.claude/agents/demo-checker.md")" "EnterWorktree, CronCreate, CronList"
+contains "agents: branch head test" "$eng" '`[ "$(git rev-parse <sha>)" = "$(git rev-parse HEAD)" ]` succeeds'
+
+out=$(oinit --pr-gate 10:5 --tracker 'ABC-####' --review-bot 'the bot' --designer)
+contains "optional on: designer created" "$out" "created   .claude/agents/demo-designer.md"
+sect=$(cat "$opt/CLAUDE.md")
+contains "optional on: gate rule" "$sect" "**No new work at 10 open PRs, again only below 5**"
+contains "optional on: review-bot rule" "$sect" "**Batch work into bigger PRs** (\`reviewBot\` in \`.claude/foreman.json\`: the bot)"
+contains "optional on: tracker rule" "$sect" "**One tracker item per agent session** (\`tracker\` in \`.claude/foreman.json\`: \`ABC-####\`)"
+contains "optional on: designer named in the tiers" "$sect" "\`demo-designer\` (Opus) for design questions"
+contains "optional on: tracker sentence" "$(cat "$opt/.claude/agents/demo-engineer.md")" "carry the tracker key your brief gives you (\`ABC-####\`)"
+contains "optional on: review sentence" "$(cat "$opt/.claude/agents/demo-implementer.md")" "PRs here are reviewed by the bot"
+check "optional on: config" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["openPrLimit"], d["openPrResume"], d["tracker"], d["reviewBot"], d["designer"])' "$opt/.claude/foreman.json")" "10 5 ABC-#### the bot True"
+check "optional on: no placeholder left" "$(grep -c '{{' "$opt/CLAUDE.md" "$opt"/.claude/agents/*.md | grep -vc ':0$')" 0
+contains "optional on: a rerun changes nothing" "$(oinit)" "0 created, 0 updated"
+check "pr gate: a resume above the limit is refused" "$(oinit --pr-gate 5:9 2>&1 | grep -c 'must be between 1 and the limit')" 1
+
+oinit --pr-gate off --tracker '' --review-bot '' --no-designer >/dev/null
+check "optional off again: section back to the default" "$(cat "$opt/CLAUDE.md")" "$sect0"
+check "optional off again: gate keys gone" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("openPrLimit" in d, d["tracker"], d["reviewBot"])' "$opt/.claude/foreman.json")" "False None None"
+check "optional off again: no optional rule" "$(grep -c 'open PRs, again only below\|Batch work into bigger PRs\|One tracker item per agent session\|demo-designer' "$opt/CLAUDE.md")" 0
+check "optional off again: the designer file stays" "$(test -e "$opt/.claude/agents/demo-designer.md" && echo yes || echo no)" yes
+check "optional off again: engineer as before" "$(cat "$opt/.claude/agents/demo-engineer.md")" "$eng"
+
 exit $fail

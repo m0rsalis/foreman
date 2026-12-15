@@ -15,7 +15,7 @@ description: Merge an agent's PR in the right order and clean up after it (stop 
 1. File the agent's report (`tmp/ops/reports/<task>.md`), set the backlog item `done` with its `pr`.
 2. If the agent has more work in its brief, leave it running. When it is finished:
    - Copy the previews its report names from `<worktree>/tmp/previews/` into the main checkout's preview folder (the first of `previews` in `.claude/foreman.json`, default `tmp/previews`). Removing the worktree deletes them, and the agent's sandbox could not write the main checkout.
-   - `claude stop <id>`, then `claude rm <id>` (with a second account for agents: `<toolsDir>/claude-agents.sh stop <id>` and `rm <id>`) (it removes the worktree when that is safe).
+   - `claude stop <id>`, then `claude rm <id>` (with a second account for agents: `<toolsDir>/claude-agents.sh stop <id>` and `rm <id>`) (it removes the worktree when that is safe). `rm` of a `-w` session removes its worktree even while a later agent works there: never `rm` an old session whose worktree another agent was started in.
    - `claude rm` refuses while the worktree has untracked files: list them (`git -C <worktree> status --porcelain --ignored`), check anything the owner needs is saved (previews copied as above), delete the rest, and `claude rm` again. Never `git worktree remove --force` work you have not looked at.
    - `git worktree prune`, `git fetch --prune`, then delete the branches. How depends on `mergeMethod` (`.claude/foreman.json`, default `merge`):
      - `merge`: `git branch -d <branch>`.
@@ -23,4 +23,4 @@ description: Merge an agent's PR in the right order and clean up after it (stop 
      - `git branch -d worktree-<task>` for every method (the branch `-w` created; when it is also the PR branch, the line above applies to it). If `-d` refuses, it holds commits that are not on main: look at them (`git log origin/<mainBranch>..worktree-<task>`) before forcing.
    - Worktrees can hold gigabytes of dependencies and caches each; a dozen left behind fill a disk.
 3. Never push to a branch after its PR merged; start a new branch from main.
-4. Remove the agent from status.json; the slot is free: start the next item (`/foreman:start-agent`). Checkpoint.
+4. Remove the agent from status.json; the slot is free: start the next item (`/foreman:start-agent`), and brief the next milestone of the design this PR belonged to, so ready items stay at or above the agent limit. With `tracker` set, close the PR's tracker item now (not before the merge) with the merge commit. Checkpoint.
