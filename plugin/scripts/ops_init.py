@@ -6,11 +6,13 @@
                 [--lanes core:1:src/core+docs,ui:2,flex:1] [--agents-account | --no-agents-account]
                 [--main-branch NAME] [--no-main-check] [--usage] [--compact-window TOKENS]
                 [--merge-by agent|lead] [--merge-method merge|squash|rebase]
-                [--tools-dir DIR] [--force PATH ...] [--dry-run] [--json]
+                [--pr-gate LIMIT[:RESUME]] [--tracker PATTERN] [--review-bot NAME]
+                [--designer | --no-designer] [--tools-dir DIR] [--force PATH ...] [--dry-run] [--json]
 
 Writes, in the checkout that holds PATH (default: the current directory):
   .claude/foreman.json             the settings (created once; flags given update their keys)
-  .claude/agents/<slug>-*.md       three agent tiers: engineer (Opus), implementer (Sonnet), checker (Haiku)
+  .claude/agents/<slug>-*.md       three agent tiers: engineer (Opus), implementer (Sonnet), checker (Haiku);
+                                   with --designer a fourth, designer (Opus: mockups and design documents)
   <tools-dir>/...                  queue, full check and its cache, main check, action runner, lead status,
                                    heartbeat filter, quiet runner, second-account wrapper, usage tools
   CLAUDE.md                        the rules, between foreman markers
@@ -59,6 +61,10 @@ TOOLS = [
     "statusline.py", "usage_write.py", "usage_show.py", "README.md", "heartbeat.md",
 ]
 TIERS = ["engineer", "implementer", "checker"]
+DESIGNER = "designer"  # the optional fourth tier (`designer` in the config)
+# Where a lead background job reports its end (`DONE|FAILED <job> <summary path>`): the lead runs no log
+# monitors, the heartbeat's `wakeOn` reads this file instead (needs_lead.py, the CLAUDE.md section).
+LEAD_JOBS_WAKE = {"path": "tmp/logs/lead-jobs.log", "pattern": "^DONE |^FAILED "}
 SLUG = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 LOCK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 COMPACT_WINDOW = 300000
@@ -366,22 +372,39 @@ OTHER_GREENS = ("the other lines that start `FULLCHECK: all green at` are not cl
                 "`, but HEAD is now <sha>` and `, but the working tree changed during the run` each covered something other than that commit")
 
 
+# May the PR branch be force-deleted? Exit status 0 only when PR <n> is MERGED (with a `mergedAt`) and
+# the branch's local tip IS the head the PR merged. A branch reused for a newer PR, or committed to
+# after the merge, has moved past that head: `-D` would delete work that may exist nowhere else (with
+# delete_branch_on_merge on, the remote copy is gone too). The `[ -n "$tip" ]` guard is not
+# decoration: a missing branch and a PR that is not merged would both print nothing, and two empty
+# strings compare equal. Any failure (no gh, no network) also means keep. A test runs the rendered
+# command against a stand-in `gh` that applies the `--jq` filter to canned PR JSON.
+BRANCH_DELETE_CHECK = ('tip="$(git rev-parse --verify -q refs/heads/<branch>)"; [ -n "$tip" ] && '
+                       '[ "$(gh pr view <n> --json state,mergedAt,headRefOid --jq '
+                       "'select(.state == \"MERGED\" and .mergedAt != null) | .headRefOid')\" = \"$tip\" ]")
+
+
 def branch_cleanup(method, main):
     """The "delete the branches" wording of the CLAUDE.md section, from `mergeMethod`. A squash or
     rebase merge puts new commits on the main branch, so the PR branch never becomes their ancestor
-    and `git branch -d` always refuses. The branch is then deleted with `-D`, decided on the PR's
-    state and never on ancestry: a CLOSED PR's branch may hold the only copy of the work. The
-    `worktree-<task>` branch `claude --bg -w` made keeps `-d`, so a refusal there means commits that
-    are not on the main branch."""
+    and `git branch -d` always refuses. The branch is then deleted with `-D`, but only when
+    BRANCH_DELETE_CHECK succeeds: decided on the PR's state and the branch tip, never on ancestry (a
+    CLOSED PR's branch, or one that moved past the merged head, may hold the only copy of the work).
+    The `worktree-<task>` branch `claude --bg -w` made keeps `-d`, so a refusal there means commits
+    that are not on the main branch."""
     if method == "merge":
         return ("`git branch -d <branch>` for the merged branch and `git branch -d worktree-<task>` (the branch `-w` made). "
                 f"If either `-d` refuses, that branch holds commits that are not on `{main}`: look at them "
                 f"(`git log origin/{main}..<branch>`) before forcing.")
-    return (f"the PR branch with `git branch -D <branch>`, only after `gh pr view <n> --json state,mergedAt` shows "
-            f"`state` `MERGED` and a `mergedAt` that is not null (a {method} merge puts new commits on `{main}`, so the "
-            "branch is never their ancestor and `-d` always refuses; never decide on ancestry, and keep the branch of a "
-            "`CLOSED` PR: it may hold the only copy of the work). The `worktree-<task>` branch `-w` made, when it is "
-            f"not the PR branch, keeps `git branch -d`: if that refuses, it holds commits that are not on `{main}`, so "
+    return (f"the PR branch with `git branch -D <branch>`, only when `{BRANCH_DELETE_CHECK}` succeeds: PR `<n>` shows "
+            "`state` `MERGED` and a `mergedAt` that is not null, and the branch's local tip is the head that PR merged "
+            "(`headRefOid`). A missing branch, a PR that is not merged, and a branch that moved past the merged head (reused "
+            "for a newer PR, or committed to after the merge) all fail it: keep the branch and look at "
+            f"`git log origin/{main}..<branch>` first, it may hold the only copy of that work. Run it right after the merge, "
+            "before the branch can be reused, and in any later clean-up pass too. "
+            f"(A {method} merge puts new commits on `{main}`, so the branch is never their ancestor and `-d` always refuses; "
+            "never decide on ancestry, and keep the branch of a `CLOSED` PR.) The `worktree-<task>` branch `-w` made, when it "
+            f"is not the PR branch, keeps `git branch -d`: if that refuses, it holds commits that are not on `{main}`, so "
             f"look at them (`git log origin/{main}..worktree-<task>`) before forcing.")
 
 
@@ -400,7 +423,8 @@ def merge_values(by, method):
             "MERGE_OWNER": "agents merge their own PRs, and",
             "MERGE_GATE": "every merge",
             "MERGE_ON_GREEN": f"Merge only on a clean green: the log's last line passes `{CLEAN_GREEN}` ({OTHER_GREENS}), "
-                              "`<sha>` in it is your branch head, and `git merge-base --is-ancestor origin/main <sha>` holds, "
+                              "`<sha>` in it is your branch head (`[ \"$(git rev-parse <sha>)\" = \"$(git rev-parse HEAD)\" ]` succeeds; if not, you "
+                              "committed after the check: rerun it), and `git merge-base --is-ancestor origin/main <sha>` holds, "
                               f"run right after `git fetch origin` (`{cmd}`; never force-push main).",
             "MERGE_LINE": "one line after each merge",
             "CHECKER_ROLE": "merging when green",
@@ -418,7 +442,8 @@ def merge_values(by, method):
         "MERGE_OWNER": "the lead merges (an agent reports its PR ready and never merges it), and",
         "MERGE_GATE": "reporting a PR ready",
         "MERGE_ON_GREEN": f"Report the PR ready only on a clean green: the log's last line passes `{CLEAN_GREEN}` ({OTHER_GREENS}), "
-                          f"`<sha>` in it is your branch head, pushed (the PR's head is `<sha>`: `{PR_HEAD_CHECK}` succeeds), and "
+                          "`<sha>` in it is your branch head (`[ \"$(git rev-parse <sha>)\" = \"$(git rev-parse HEAD)\" ]` succeeds; if not, you "
+                          f"committed after the check: rerun it), pushed (the PR's head is `<sha>`: `{PR_HEAD_CHECK}` succeeds), and "
                           "`git merge-base --is-ancestor origin/main <sha>` holds, run right after `git fetch origin`. Never merge it yourself: "
                           "the lead merges. Never force-push main.",
         "MERGE_LINE": "one line when a PR is ready for the lead to merge",
@@ -431,6 +456,43 @@ def merge_values(by, method):
                         "Never merge: the lead does.",
         "CHECKER_RESULT": "ready or not",
     }
+
+
+def parse_pr_gate(text):
+    """`10:5` -> (10, 5), `10` -> (10, 10). The open-PR gate closes at the limit and opens again
+    only below the resume mark (lead_status.pr_gate_settings reads the same keys)."""
+    m = re.match(r"^\s*(\d+)\s*(?::\s*(\d+))?\s*$", text or "")
+    if not m or int(m.group(1)) <= 0:
+        raise SystemExit(f"ops_init: --pr-gate {text!r} must be LIMIT or LIMIT:RESUME, positive integers")
+    limit = int(m.group(1))
+    resume = int(m.group(2)) if m.group(2) else limit
+    if resume <= 0 or resume > limit:
+        raise SystemExit(f"ops_init: --pr-gate resume {resume} must be between 1 and the limit {limit}")
+    return limit, resume
+
+
+def optional_values(config):
+    """The CLAUDE.md rules and agent-file sentences of the optional settings (`tracker`, `reviewBot`,
+    `openPrLimit`). An empty rule drops its line from the section; an empty sentence leaves the agent
+    file as it is without the setting, so a repo that sets none of them gets the text it had before."""
+    tracker = str(config.get("tracker") or "").strip()
+    bot = str(config.get("reviewBot") or "").strip()
+    gate = config.get("openPrLimit")
+    out = {"TRACKER": tracker, "REVIEW_BOT": bot, "TRACKER_AGENT": "", "REVIEW_AGENT": "",
+           "TRACKER_RULE": "", "REVIEW_RULE": "", "PR_GATE_RULE": "", "PR_LIMIT": "", "PR_RESUME": ""}
+    if tracker:
+        out["TRACKER_RULE"] = "tracker"
+        out["TRACKER_AGENT"] = (" Each commit, the PR title and the PR body carry the tracker key your brief gives you "
+                                f"(`{tracker}`), never a key seen anywhere else.")
+    if bot:
+        out["REVIEW_RULE"] = "review-bot"
+        out["REVIEW_AGENT"] = (f" PRs here are reviewed by {bot} and the lead spends its reviews: open the PR as a draft "
+                               f"when {bot} reviews a PR as it leaves draft, and never post {bot} commands yourself.")
+    if isinstance(gate, int) and not isinstance(gate, bool) and gate > 0:
+        resume = config.get("openPrResume")
+        resume = resume if isinstance(resume, int) and not isinstance(resume, bool) and 0 < resume <= gate else gate
+        out.update(PR_GATE_RULE="pr-gate", PR_LIMIT=gate, PR_RESUME=resume)
+    return out
 
 
 def permissions(tools, agents_merge=True):
@@ -484,6 +546,10 @@ def main(argv=None):
     p.add_argument("--compact-window", type=int)
     p.add_argument("--merge-by", choices=MERGE_BY)
     p.add_argument("--merge-method", choices=MERGE_METHODS)
+    p.add_argument("--pr-gate")
+    p.add_argument("--tracker")
+    p.add_argument("--review-bot")
+    p.add_argument("--designer", action=argparse.BooleanOptionalAction)
     p.add_argument("--tools-dir")
     p.add_argument("--force", action="append", default=[])
     p.add_argument("--dry-run", action="store_true")
@@ -531,6 +597,10 @@ def main(argv=None):
         "autoCompactWindow": COMPACT_WINDOW,
         "mergeBy": "agent",
         "mergeMethod": "merge",
+        "wakeOn": [dict(LEAD_JOBS_WAKE)],
+        "tracker": None,
+        "reviewBot": None,
+        "designer": False,
         "previews": ["tmp/previews"],
         "action": None,
         "decisionLog": None,
@@ -546,11 +616,21 @@ def main(argv=None):
         "lanes": parse_lanes(a.lanes) if a.lanes is not None else None,
         "agentsAccount": a.agents_account, "mainBranch": a.main_branch, "mainCheck": a.main_check,
         "usage": a.usage, "autoCompactWindow": a.compact_window,
-        "mergeBy": a.merge_by, "mergeMethod": a.merge_method,
+        "mergeBy": a.merge_by, "mergeMethod": a.merge_method, "designer": a.designer,
     }
     for key, value in flags.items():
         if value is not None:
             config[key] = value
+    # Text settings: an empty value switches the setting off (`--tracker ""`).
+    for key, value in (("tracker", a.tracker), ("reviewBot", a.review_bot)):
+        if value is not None:
+            config[key] = value.strip() or None
+    if a.pr_gate is not None:
+        if a.pr_gate.strip() in ("", "0", "off"):
+            config.pop("openPrLimit", None)
+            config.pop("openPrResume", None)
+        else:
+            config["openPrLimit"], config["openPrResume"] = parse_pr_gate(a.pr_gate)
     if not SLUG.match(str(config["slug"])):
         raise SystemExit(f"ops_init: slug {config['slug']!r} must be lowercase letters, digits and dashes")
     for key, allowed in (("mergeBy", MERGE_BY), ("mergeMethod", MERGE_METHODS)):
@@ -586,7 +666,10 @@ def main(argv=None):
         "NOW": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "PREVIEW_DIR": next((p for p in config.get("previews") or [] if isinstance(p, str) and p), "tmp/previews"),
         **merge_values(config["mergeBy"], config["mergeMethod"]),
+        **optional_values(config),
     }
+    values["DESIGNER_TIER"] = (f"; `{config['slug']}-designer` (Opus) for design questions: information architecture, mockups and "
+                               f"design documents for {config['owner']} to approve, never app code" if config.get("designer") else "")
 
     window = int(config.get("autoCompactWindow") or 0)
     has_check = bool(config.get("fullCheck") or config.get("checkCommand"))
@@ -596,6 +679,8 @@ def main(argv=None):
     values["ACCOUNTS_RULE"] = rule("accounts", values) if config.get("agentsAccount") else ""
     values["LANES_RULE"] = rule("lanes", values) if lanes_text(config).startswith("Lanes:") else rule("tracks", values)
     values["USAGE_RULE"] = rule("usage", values) if config.get("usage") else ""
+    for key in ("TRACKER_RULE", "REVIEW_RULE", "PR_GATE_RULE"):
+        values[key] = rule(values[key], values) if values[key] else ""
     values["MAINCHECK"] = (
         f"`{tools}/main_fullcheck.sh` is the safety net: a forced check of `origin/{config['mainBranch']}` in its own detached worktree "
         "(`.claude/worktrees/main-check`) whose greens seed the cache; the heartbeat starts it when the branch moved and the queue is empty, "
@@ -604,7 +689,9 @@ def main(argv=None):
     )
 
     # 2. Files the init owns until someone edits them.
-    for tier in TIERS:
+    # The designer is written only while `designer` is on. Switching it off leaves the file (it may be
+    # edited, and the init never deletes one); the CLAUDE.md section stops naming it.
+    for tier in TIERS + ([DESIGNER] if config.get("designer") else []):
         run.managed(f".claude/agents/{config['slug']}-{tier}.md", render(template(f"agents/{tier}.md"), values))
     for name in TOOLS:
         mode = 0o755 if name.endswith((".sh", ".py")) else None
@@ -613,7 +700,7 @@ def main(argv=None):
             text = render(text, values)
         run.managed(f"{tools}/{name}", text, mode)
     section = template("claude-section.md")
-    for key in ("ACCOUNTS_RULE", "USAGE_RULE"):
+    for key in ("ACCOUNTS_RULE", "USAGE_RULE", "TRACKER_RULE", "REVIEW_RULE", "PR_GATE_RULE"):
         if not values[key]:
             section = section.replace("{{%s}}\n" % key, "")
     run.claude_md(re.sub(r"[ \t]+\n", "\n", render(section, values)))

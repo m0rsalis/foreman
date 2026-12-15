@@ -1,6 +1,8 @@
 #!/bin/bash
-# Tests for needs_lead.py (make test-tools): the heartbeat wakes the lead on a
-# change or after the quiet limit, and stays silent otherwise.
+# Tests for needs_lead.py (make test-tools), end to end on an initialised repo: the
+# heartbeat wakes the lead only for what it must act on (an agent gone without a report,
+# stalls, usage, a red main check, briefs low) or after the quiet limit, and stays silent
+# otherwise. test_needs_lead.py covers each reason in depth (slots, the PR gate, wakeOn).
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=lib.sh
 . "$here/lib.sh"
@@ -8,21 +10,29 @@ repo=$(make_repo)
 t=$(mktemp -d)
 trap 'rm -rf "$t" "$repo"' EXIT
 python3 "$INIT" --repo "$repo" --owner Sam --slug demo >/dev/null || { echo "FAIL: init"; exit 1; }
-# A config of its own: the second account on (its list is read), no lanes yet.
-echo '{"heartbeatName":"demo-heartbeat","agentsAccount":true}' >"$t/config.json"
+# A config of its own: the second account on (its list is read), no lanes yet, agentCap 0 so
+# no free slot or ready-brief minimum adds its line, and a wakeOn log that gives a wake on demand.
+printf '{"heartbeatName":"demo-heartbeat","agentsAccount":true,"agentCap":0,"wakeOn":[{"path":"%s","pattern":"^DONE "}]}' \
+  "$t/jobs.log" >"$t/config.json"
 export NEEDS_LEAD_AGENTS=$t/agents.json NEEDS_LEAD_AGENTS2=$t/agents2.json NEEDS_LEAD_PRS=$t/prs.json \
+  NEEDS_LEAD_STATUS=$t/status.json NEEDS_LEAD_REPORTS=$t/reports \
   NEEDS_LEAD_BACKLOG=$t/backlog.json NEEDS_LEAD_STATE=$t/state.json NEEDS_LEAD_USAGE=$t/usage \
   NEEDS_LEAD_SESSIONS=$t/sessions NEEDS_LEAD_PS=$t/ps.txt NEEDS_LEAD_CONFIG=$t/config.json
 # An empty session registry and process table: the stall check must never
 # read the machine's live agents (a real agent's long command broke "first
 # run notifies").
-mkdir "$t/usage" "$t/sessions"
+mkdir "$t/usage" "$t/sessions" "$t/reports"
 : >"$t/ps.txt"
 N="python3 $repo/tools/foreman/needs_lead.py"
 # Overrides lib.sh's exact check: the expectation is a glob pattern here.
 # shellcheck disable=SC2254  # the expected value is a glob on purpose
 check() { case "$2" in $3) echo "ok: $1" ;; *) echo "FAIL: $1 (got '$2', want '$3')"; fail=1 ;; esac; }
 
+# The lead's record: status.json agents, each started at the epoch, so any report file
+# written by this test is newer than its start.
+status() { printf '{"agents":[%s]}' "$1" >"$t/status.json"; }
+entry() { printf '{"sessionName":"%s","startedAt":"1970-01-01T00:00:00Z","state":"working"}' "$1"; }
+status "$(entry scale-build)"
 echo '[{"name":"scale-build","state":"working","status":"busy","pid":1},{"name":"demo-heartbeat","state":"working","pid":2}]' >"$t/agents.json"
 echo '[]' >"$t/prs.json"
 echo '[]' >"$t/agents2.json"
@@ -30,44 +40,44 @@ echo '{"items":[{"id":"B-1","status":"in-progress"},{"id":"B-2","status":"done"}
 
 check "first run notifies" "$(NEEDS_LEAD_NOW=1000 $N)" "NOTIFY first*"
 check "nothing changed: quiet" "$(NEEDS_LEAD_NOW=1600 $N)" "QUIET"
-# busy/idle flips and the heartbeat's own state are not changes.
+# busy/idle flips, the heartbeat's own state, a new PR and a backlog change wake nobody:
+# the lead merges the PRs and edits the backlog itself.
 echo '[{"name":"scale-build","state":"working","status":"idle","pid":1},{"name":"demo-heartbeat","state":"done","pid":null}]' >"$t/agents.json"
-check "status flip and heartbeat ignored" "$(NEEDS_LEAD_NOW=2200 $N)" "QUIET"
-echo '[{"name":"scale-build","state":"done","status":"idle","pid":null}]' >"$t/agents.json"
-check "agent ended: notifies" "$(NEEDS_LEAD_NOW=2800 $N)" "NOTIFY*scale-build: working -> done (no process)*"
 echo '[{"number":264}]' >"$t/prs.json"
-check "new PR: notifies" "$(NEEDS_LEAD_NOW=3400 $N)" "NOTIFY*PR #264*"
-check "then quiet again" "$(NEEDS_LEAD_NOW=4000 $N)" "QUIET"
-check "quiet limit: notifies" "$(NEEDS_LEAD_NOW=$((3400 + 7200)) $N)" "NOTIFY no change for 120 min*"
 echo '{"items":[{"id":"B-1","status":"done"},{"id":"B-2","status":"done"}]}' >"$t/backlog.json"
-check "backlog change: notifies" "$(NEEDS_LEAD_NOW=11000 $N)" "NOTIFY*B-1: in-progress -> gone*"
+check "status flip, heartbeat, new PR, backlog change: quiet" "$(NEEDS_LEAD_NOW=2200 $N)" "QUIET"
+# An agent that ends with its report filed is quiet; one that ends without wakes the lead, once.
+echo '[{"name":"scale-build","state":"done","status":"idle","pid":null}]' >"$t/agents.json"
+echo report >"$t/reports/scale-build.md"
+check "agent ended, report filed: quiet" "$(NEEDS_LEAD_NOW=2800 $N)" "QUIET"
+rm "$t/reports/scale-build.md"
+check "agent ended, no report: notifies" "$(NEEDS_LEAD_NOW=3400 $N)" "NOTIFY scale-build done (no process) with no report filed since it started"
+check "then quiet again" "$(NEEDS_LEAD_NOW=4000 $N)" "QUIET"
+check "quiet limit: notifies" "$(NEEDS_LEAD_NOW=$((3400 + 21600)) $N)" "NOTIFY no change for 360 min*"
 # The agents' account has its own list; the lead shows in both without a state.
+status "$(entry fx)"
 echo '[{"name":"lead","kind":"interactive","pid":3}]' >"$t/agents.json"
 echo '[{"name":"lead","kind":"interactive","pid":3},{"name":"fx","kind":"background","state":"working","pid":4}]' >"$t/agents2.json"
-check "agents account read" "$(NEEDS_LEAD_NOW=11600 $N)" "NOTIFY*agent fx: none -> working*"
+check "agents account read: alive there, quiet" "$(NEEDS_LEAD_NOW=25600 $N)" "QUIET"
 echo '[{"name":"fx","kind":"background","state":"done"}]' >"$t/agents2.json"
-check "agents account change" "$(NEEDS_LEAD_NOW=12200 $N)" "NOTIFY*fx: working -> done (no process)*"
+check "agents account: ended without a report" "$(NEEDS_LEAD_NOW=26200 $N)" "NOTIFY fx done (no process)*"
 
-# Only this repo's background sessions: the lists hold every session on the
-# machine. Another repo's agent and heartbeat (a heartbeat name this config does
-# not ignore) and an interactive session in this very checkout change nothing;
-# an agent in a worktree inside the main checkout or outside it does.
+# Only this repo's background sessions count: the lists hold every session on the
+# machine. A listed agent whose session runs in another repo has no session here;
+# agents in a worktree inside the main checkout or outside it are this repo's.
 echo '[]' >"$t/agents2.json"
-echo '[]' >"$t/agents.json"
-NEEDS_LEAD_NOW=12800 $N >/dev/null
 other=/elsewhere/other-repo
-cat >"$t/agents.json" <<EOF
-[{"name":"other-agent","kind":"background","state":"working","pid":5,"cwd":"$other/.claude/worktrees/other-agent"},
- {"name":"ops-heartbeat","kind":"background","state":"working","pid":6,"cwd":"$other"},
- {"name":"Design chat","kind":"interactive","status":"idle","pid":7,"cwd":"$repo"}]
-EOF
-check "other repos' and interactive sessions: quiet" "$(NEEDS_LEAD_NOW=13400 $N)" "QUIET"
 git -C "$repo" worktree add -q "$t/wt" -b side
+status "$(entry in-tree),$(entry out-tree),$(entry elsewhere)"
 cat >"$t/agents.json" <<EOF
 [{"name":"in-tree","kind":"background","state":"working","pid":8,"cwd":"$repo/.claude/worktrees/in-tree"},
- {"name":"out-tree","kind":"background","state":"working","pid":9,"cwd":"$t/wt"}]
+ {"name":"out-tree","kind":"background","state":"working","pid":9,"cwd":"$t/wt"},
+ {"name":"elsewhere","kind":"background","state":"working","pid":5,"cwd":"$other/.claude/worktrees/elsewhere"},
+ {"name":"Design chat","kind":"interactive","status":"idle","pid":7,"cwd":"$repo"}]
 EOF
-check "agents in this repo's worktrees notify" "$(NEEDS_LEAD_NOW=14000 $N)" "NOTIFY agent in-tree: none -> working; agent out-tree: none -> working"
+check "this repo's worktrees alive; another repo's session is not ours" "$(NEEDS_LEAD_NOW=26800 $N)" "NOTIFY elsewhere no session (no process) with no report filed since it started"
+status ""
+echo '[]' >"$t/agents.json"
 
 # Stalls: an idle agent with nothing running, and a command running too long.
 echo '[]' >"$t/agents2.json"
@@ -143,21 +153,20 @@ out=$(env $P $N)
 check "low and empty lanes wake the lead" "$out" "NOTIFY*pipeline empty: assets 0 ready, nothing defined to brief: tell the owner*briefs low: client 1 ready (min 2), 1 defined to brief*"
 check "a full lane is not named" "$(echo "$out" | grep -c 'core')" 0
 check "unchanged: quiet" "$(env $P $N)" "QUIET"
-echo '[{"number":500}]' >"$t/prs.json"
-check "another wake carries the low lanes" "$(env $P $N)" "NOTIFY*PR #500: none -> open; pipeline empty: assets*briefs low: client*"
+echo "DONE job tmp/summary.md" >>"$t/jobs.log"
+check "another wake carries the low lanes" "$(env $P $N)" "NOTIFY*DONE job tmp/summary.md; pipeline empty: assets*briefs low: client*"
 bl "$(echo "$C" | sed 's/"lane":"core","dependsOn"/"lane":"core","blockedBy":"Sam","dependsOn"/'),$K,$A,$F"
 check "a lane going low alone wakes it" "$(env $P $N)" "NOTIFY pipeline empty: core 1 ready*"
 check "and only once" "$(env $P $N)" "QUIET"
 bl "$(echo "$C" | sed 's/"lane":"core","dependsOn"/"lane":"core","blockedBy":"Sam","dependsOn"/'),$(echo "$K" | sed 's/"defined","lane":"client"/"defined","lane":"client","blockedBy":"Sam"/'),$A,$F"
 check "a low lane turning empty wakes it" "$(env $P $N)" "NOTIFY pipeline empty: client 1 ready*"
 bl "$C"',{"id":"K1","status":"ready","lane":"client"},{"id":"K2","status":"ready","lane":"client"},{"id":"A1","status":"ready","lane":"assets"},{"id":"A2","status":"ready","lane":"assets"}'
-echo '[]' >"$t/prs.json"
 out=$(env $P $N)
 check "refilled: the wake names no lane" "$(echo "$out" | grep -c 'briefs low\|pipeline empty')" 0
 bl '{"id":"A1","status":"ready","lane":"assets"},{"id":"A2","status":"ready","lane":"assets"},{"id":"K1","status":"ready","lane":"client"},{"id":"K2","status":"ready","lane":"client"}'
 check "a lane low again wakes it again" "$(env $P $N)" "NOTIFY*pipeline empty: core 0 ready*"
 echo '{"items":[{"id":"X","status":"ready"}]}' >"$t/backlog.json"
-check "no lanes in the backlog: not counted" "$(env $P $N | grep -c 'briefs low\|pipeline empty')" 0
+check "no lanes, agentCap 0: no minimum" "$(env $P $N | grep -c 'briefs low\|pipeline empty')" 0
 
 # --- the main check (safety net, suite cache): started when main moved and
 # the check queue is empty, a red run wakes the lead once ---

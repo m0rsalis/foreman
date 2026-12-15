@@ -1,14 +1,35 @@
 #!/usr/bin/env python3
 """Tells the heartbeat whether the lead needs waking (heartbeat.md beside this file).
 
-Prints one line: `NOTIFY <why>` when the agents' states, the open PRs or the
-backlog changed since the last check-in, or when the lead has not been woken
-for NEEDS_LEAD_MAX_QUIET_MIN minutes (default 120: catches a stalled agent,
-which changes nothing); otherwise `QUIET`. The heartbeat messages the lead
-only on NOTIFY.
+Prints one line: `NOTIFY <why>` only for events the lead must act on, otherwise
+`QUIET`. The heartbeat messages the lead only on NOTIFY.
 
-Why: a check-in costs the lead one turn at its full context (about 1.40 USD
-of list-price usage at 400k tokens), and most check-ins find nothing to do.
+Why: every wake costs the lead a turn at its full context (about 1.40 USD of
+list-price usage at 400k tokens) and produces a message the owner sees. So the
+lead is woken for what it must act on, and for nothing it already knows:
+
+- an agent listed in tmp/ops/status.json (`agents[]`, matched on sessionName) that is
+  done, stopped or has no process AND has no report tmp/ops/reports/<sessionName>.md
+  modified after its `startedAt`: it died or hit a usage limit without reporting.
+  Once per agent per episode (`reported` in the state file). A finished agent whose
+  report is filed, and an agent not in status.json, never wake the lead; entries whose
+  own `state` there is stopped/merged/superseded/removed are the lead's closed
+  records and are skipped. An entry without `startedAt` falls back to the session's
+  own creation time in `claude agents --json` (createdAt/startedAt); failing that it
+  counts as reported. status.json unreadable: NOTIFY `cannot verify agents` once per
+  episode, never silence.
+- stalls, usage thresholds, a red main check, briefs low, a free slot (below).
+- `wakeOn` in .claude/foreman.json: a list of {"path": <repo-relative file>, "pattern":
+  <Python regex>}. NOTIFY with the matching lines (up to 3 per file, each cut to 160
+  characters) appended since the last check. A byte offset per path is kept in `wake`
+  in the state file; a file that shrank was rotated, so it is read from the start; a
+  file that already exists at its first check stores its end (no backlog flood); one that
+  is absent at a check stores offset 0, so events written before the next check still wake.
+- NEEDS_LEAD_MAX_QUIET_MIN minutes (default 360) without a wake: a routine check.
+
+Not wake reasons any more: backlog status changes and open PRs (the lead edits the
+backlog itself, agents report new PRs and the lead merges them), and an agent changing
+state while its report is filed, except that it frees a slot (free slot, below).
 
 With agentsAccount set (.claude/foreman.json) agents run on a second account
 (claude-agents.sh): each account's background service lists only its own
@@ -35,8 +56,8 @@ counts each lane with a minReady (default 2; the lane called flex has none).
 Under it, NOTIFY `briefs low: <lane> ...` when the lane first goes low or drops
 further (`pipeline` in the state file), and the line rides along on every later
 NOTIFY while the lane stays low. `pipeline empty: <lane> ...` means nothing
-defined is left to brief: the lead tells the owner. Only a backlog or config
-with `lanes` is counted.
+defined is left to brief: the lead tells the owner. Without `lanes` the one lane
+is `all` (free slot, below).
 
 Usage thresholds (the lead tells the owner): from
 tmp/ops/usage/<account>.json (NEEDS_LEAD_USAGE overrides the folder), NOTIFY
@@ -45,10 +66,31 @@ or 95%, or a 5-hour window crosses 90%. Once per crossing per window period
 (`usage` in the state file; a resetsAt more than 30 min away from the stored one
 is a new period and re-arms it). Readings over 2 h old are ignored.
 
+Free slot (the pipeline must never run dry): the limit is lead_status.agent_limit (`agentLimit`
+in status.json, else `agentCap` in the config, else 4). Running agents are the status.json
+entries with a live session on either account (an entry without a sessionName counts while
+listed); entries whose own `state` is parked/stopped/merged/superseded/removed hold no slot. An
+alive agent whose report is filed counts as running until the lead stops it. With running < limit:
+NOTIFY `slot free: <running> of <limit> running; next ready: <id> (<n> ready)`, at every check
+while the slot stays free and something is ready (the lead can act); with nothing ready,
+`...; nothing ready, <m> defined to brief` or `...; pipeline empty: tell the owner`, once when
+the slot opens and again when the free count rises (`slots` in the state file). Ready means status
+ready, not blocked, every dependsOn done or merged. Without `lanes`, briefs low counts the whole
+backlog as one lane, `all`, with the limit as its minimum.
+
+Open-PR gate (optional, the owner's rule): `openPrLimit` and `openPrResume` in the config, absent
+means no gate and no gh call. The count is every open PR of the repo, drafts included (gh; NEEDS_LEAD_PRS
+replaces it in tests). Closed when the count reaches the limit, open again only below resumeBelow
+(`prGate` in the state file keeps the state between checks). While closed no `slot free` line is sent
+(only fix rounds go on). It holds back starts, not PRs: agents already running still open theirs, so
+the count can pass the limit by up to the agents running when it closed. NOTIFY `PR gate open: ...`
+once when it reopens. A count gh cannot give is
+NOTIFY `cannot read open PRs (gh failed)` once per episode and the gate keeps its state, never 0.
+
 State lives in tmp/ops/heartbeat_state.json. Inputs can be replaced for
-tests: NEEDS_LEAD_AGENTS, NEEDS_LEAD_AGENTS2 and NEEDS_LEAD_PRS (JSON files
-instead of `claude agents --json --all` on the main and the agents' account
-and `gh pr list`), NEEDS_LEAD_BACKLOG, NEEDS_LEAD_STATE, NEEDS_LEAD_NOW
+tests: NEEDS_LEAD_AGENTS and NEEDS_LEAD_AGENTS2 (JSON files instead of
+`claude agents --json --all` on the main and the agents' account),
+NEEDS_LEAD_STATUS (status.json), NEEDS_LEAD_REPORTS (the reports folder), NEEDS_LEAD_BACKLOG, NEEDS_LEAD_STATE, NEEDS_LEAD_NOW
 (epoch seconds), NEEDS_LEAD_CONFIG (a config JSON file instead of
 .claude/foreman.json), NEEDS_LEAD_SESSIONS (a registry folder), NEEDS_LEAD_PS (a file
 with `ps -A -o pid=,ppid=,etime=,command=` output; setting either skips the
@@ -56,6 +98,7 @@ pid-alive check).
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -64,7 +107,9 @@ from datetime import datetime
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.dont_write_bytecode = True  # a __pycache__ here would dirty the checkout and turn the suite cache off
 sys.path.insert(0, HERE)
-from lead_status import in_repo, pipeline, pipeline_alerts, repo_paths  # noqa: E402  (one rule for both tools)
+from lead_status import (agent_limit, gate_state, in_repo, open_pr_count, pipeline, pipeline_alerts,  # noqa: E402
+                         pr_gate_settings, ready_items, repo_paths, running_agents,
+                         to_brief_count)  # one rule for both tools
 import ops_config  # noqa: E402
 
 ROOT = ops_config.main_checkout()
@@ -242,12 +287,12 @@ def load_backlog():
         return {'items': []}
 
 
-def pipeline_check(backlog, old):
+def pipeline_check(backlog, old, limit=None):
     """(fresh, standing, state): fresh lines for lanes newly low, lower than at the
     last run or newly empty; standing lines for lanes still low as before; state
     {lane: [ready, empty]} for the low lanes."""
     data = backlog if isinstance(backlog, dict) else {}
-    depth, alerts = pipeline(data, CONFIG), pipeline_alerts(data, CONFIG)
+    depth, alerts = pipeline(data, CONFIG), pipeline_alerts(data, CONFIG, limit)
     state, fresh, standing = {}, [], []
     for lane, line in sorted(alerts.items()):
         ready, empty = depth[lane][0], depth[lane][1] == 0
@@ -258,28 +303,165 @@ def pipeline_check(backlog, old):
     return fresh, standing, state
 
 
-def snapshot(backlog):
-    agents = load_json('NEEDS_LEAD_AGENTS', ['claude', 'agents', '--json', '--all'], [])
+CLOSED_STATES = ('stopped', 'merged', 'superseded', 'removed')
+
+
+def load_status():
+    """status.json as a dict, {} when missing or unreadable (agents_unreported reports that)."""
+    try:
+        with open(os.environ.get('NEEDS_LEAD_STATUS', os.path.join(OPS, 'status.json'))) as f:
+            doc = json.load(f)
+        return doc if isinstance(doc, dict) else {}
+    except Exception:
+        return {}
+
+
+def live_sessions():
+    """{name or id: session} of this repo's background sessions, on both accounts."""
+    live = load_json('NEEDS_LEAD_AGENTS', ['claude', 'agents', '--json', '--all'], [])
     if CONFIG.get('agentsAccount') or os.environ.get('NEEDS_LEAD_AGENTS2'):
-        agents += load_json('NEEDS_LEAD_AGENTS2', [AGENTS_CLAUDE, 'agents', '--json', '--all'], [])
-    prs = load_json('NEEDS_LEAD_PRS', ['gh', 'pr', 'list', '--state', 'open', '--json', 'number'], [])
-    snap = {}
-    for a in agents:
-        name = a.get('name') or a.get('id')
-        # Interactive sessions have no state (and appear in both accounts' lists):
-        # the owner opening or closing one is no reason to wake the lead.
-        if not name or name.startswith(IGNORED) or not a.get('state') or not in_repo(a.get('cwd'), REPO_PATHS):
+        live += load_json('NEEDS_LEAD_AGENTS2', [AGENTS_CLAUDE, 'agents', '--json', '--all'], [])
+    by_name = {}
+    for a in live:
+        if isinstance(a, dict) and a.get('state') and in_repo(a.get('cwd'), REPO_PATHS):
+            by_name[a.get('name') or a.get('id')] = a
+    return by_name
+
+
+def read_open_prs():
+    """Open PR count (drafts included), None when it cannot be read. NEEDS_LEAD_PRS (a JSON list file) stands in
+    for gh in tests."""
+    path = os.environ.get('NEEDS_LEAD_PRS')
+    if path is None:
+        return open_pr_count()
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        return len(data) if isinstance(data, list) else None
+    except Exception:
+        return None
+
+
+def gate_check(status, old):
+    """(messages, state, closed): the open-PR gate (see the docstring). No `openPrLimit` in the config: no
+    gate, no gh call. The state {'state', 'open', 'unread'} is kept under `prGate`; the first previous state
+    may come from status.json's own prGate."""
+    settings = pr_gate_settings(CONFIG)
+    if settings is None:
+        return [], {}, False
+    recorded = status.get('prGate') if isinstance(status.get('prGate'), dict) else {}
+    prev = (old or {}).get('state') or recorded.get('state')
+    n = read_open_prs()
+    new = gate_state(settings, n, prev)
+    msgs = []
+    if n is None:
+        if not (old or {}).get('unread'):
+            msgs.append(f'cannot read open PRs (gh failed): the PR gate stays {new}')
+    elif prev == 'closed' and new == 'open':
+        msgs.append(f'PR gate open: {n} open PRs, below {settings[1]}: new work may start')
+    return msgs, {'state': new, 'open': n, 'unread': n is None}, new == 'closed'
+
+
+def slots_check(backlog, status, sessions, old, gate_closed=False):
+    """(line or None, state): a free slot the lead can fill (see the docstring). state is
+    {'free': <free slots>}, kept under `slots`. With a slot free and something ready the line
+    repeats at every check; with nothing ready it comes when the slot opens and when the number
+    of free slots rises, then stays quiet."""
+    if gate_closed:
+        return None, {'free': 0}  # fix rounds only; free is 0 so the slot line comes again when the gate opens
+    limit = agent_limit(status, CONFIG)
+    listed = status.get('agents') if isinstance(status.get('agents'), list) else []
+    running = len(running_agents(listed, sessions, IGNORED))
+    free = limit - running
+    if free <= 0:
+        return None, {'free': 0}
+    data = backlog if isinstance(backlog, dict) else {}
+    ready, defined = ready_items(data), to_brief_count(data)
+    head = f'slot free: {running} of {limit} running; '
+    before = (old or {}).get('free', 0)
+    before = before if isinstance(before, int) else 0
+    if ready:
+        return f'{head}next ready: {ready[0].get("id")} ({len(ready)} ready)', {'free': free}
+    line = None
+    if free > before:
+        line = f'{head}nothing ready, {defined} defined to brief' if defined else f'{head}pipeline empty: tell the owner'
+    return line, {'free': free}
+WAKE_LINES, WAKE_CUT = 3, 160
+
+
+def agents_unreported(old_reported):
+    """([messages], episode keys): status.json agents that are done, stopped or without a
+    process and have no report newer than their startedAt (see the docstring)."""
+    status_path = os.environ.get('NEEDS_LEAD_STATUS', os.path.join(OPS, 'status.json'))
+    reports = os.environ.get('NEEDS_LEAD_REPORTS', os.path.join(OPS, 'reports'))
+    try:
+        with open(status_path) as f:
+            listed = json.load(f)['agents']
+        if not isinstance(listed, list):
+            raise ValueError('agents is not a list')
+    except Exception:
+        key = 'status.json unreadable'
+        return ([] if key in old_reported else ['cannot verify agents: tmp/ops/status.json unreadable']), [key]
+    by_name = live_sessions()
+    msgs, keys = [], []
+    for e in listed:
+        name = e.get('sessionName') if isinstance(e, dict) else None
+        if not name or name.startswith(IGNORED) or str(e.get('state', '')).lower() in CLOSED_STATES:
             continue
-        # state (working, done, stopped) and whether a process is alive; the
-        # busy/idle status flips all the time and is left out on purpose.
-        snap['agent ' + name] = f"{a.get('state')}{'' if a.get('pid') else ' (no process)'}"
-    for p in prs:
-        snap[f"PR #{p.get('number')}"] = 'open'
-    items = backlog.get('items', []) if isinstance(backlog, dict) else backlog
-    for i in items:
-        if i.get('status') != 'done':
-            snap[i.get('id')] = i.get('status')
-    return snap
+        a = by_name.get(name)
+        if a is not None and a.get('state') not in ('done', 'stopped') and a.get('pid'):
+            continue  # alive
+        started = to_s(e.get('startedAt')) if e.get('startedAt') else None
+        if started is None and a is not None:
+            started = to_s(a.get('createdAt') or a.get('startedAt')) if (a.get('createdAt') or a.get('startedAt')) else None
+        if started is None:
+            continue  # nothing to compare a report against: treated as reported
+        try:
+            reported = os.path.getmtime(os.path.join(reports, f'{name}.md')) > started
+        except OSError:
+            reported = False
+        if reported:
+            continue
+        key = f'unreported {name} {e.get("startedAt")}'
+        keys.append(key)
+        if key not in old_reported:
+            state = (a.get('state') if a else None) or 'no session'
+            msgs.append(f'{name} {state}{"" if a and a.get("pid") else " (no process)"} with no report filed since it started')
+    return msgs, keys
+
+
+def wake_on(old_offsets):
+    """([messages], new offsets) for the `wakeOn` files (see the docstring)."""
+    msgs, offsets = [], {}
+    for w in CONFIG.get('wakeOn') or []:
+        path, pattern = (w or {}).get('path'), (w or {}).get('pattern')
+        if not path or not pattern:
+            continue
+        try:
+            rx = re.compile(pattern)
+        except re.error:
+            msgs.append(f'wakeOn {path}: invalid pattern')
+            continue
+        full = os.path.join(ROOT, path)
+        try:
+            size = os.path.getsize(full)
+        except OSError:
+            offsets[path] = 0  # absent now: whatever creates it is read from its first byte
+            continue
+        before = old_offsets.get(path)
+        if not isinstance(before, int):
+            offsets[path] = size  # first sight: no backlog flood
+            continue
+        start = 0 if size < before else before
+        with open(full, 'rb') as f:
+            f.seek(start)
+            data = f.read(size - start)
+        end = data.rfind(b'\n') + 1  # a half-written last line waits for the next check
+        offsets[path] = start + end
+        hits = [ln[:WAKE_CUT] for ln in data[:end].decode('utf-8', 'replace').splitlines() if rx.search(ln)]
+        if hits:
+            msgs.append(f'{path}: ' + ' | '.join(hits[:WAKE_LINES]))
+    return msgs, offsets
 
 
 def main_check(old):
@@ -353,30 +535,25 @@ def main_check(old):
 def main():
     state_path = os.environ.get('NEEDS_LEAD_STATE', os.path.join(OPS, 'heartbeat_state.json'))
     now = float(os.environ.get('NEEDS_LEAD_NOW', time.time()))
-    max_quiet = float(os.environ.get('NEEDS_LEAD_MAX_QUIET_MIN', 120)) * 60
+    max_quiet = float(os.environ.get('NEEDS_LEAD_MAX_QUIET_MIN', 360)) * 60
     try:
         with open(state_path) as f:
             old = json.load(f)
     except Exception:
         old = None
     backlog = load_backlog()
-    snap = snapshot(backlog)
     stuck = stalls(now)
     seen = set((old or {}).get('stalls', []))
     fresh = [m for k, m in sorted(stuck.items()) if k not in seen]
+    dead, dead_keys = agents_unreported((old or {}).get('reported', []))
+    fresh += dead
+    wake, wake_state = wake_on((old or {}).get('wake', {}))
+    fresh += wake
     why = None
     if old is None:
         why = 'first check-in'
-    else:
-        before = old.get('snap', {})
-        changes = []
-        for k in sorted(set(before) | set(snap)):
-            if before.get(k) != snap.get(k):
-                changes.append(f"{k}: {before.get(k, 'none')} -> {snap.get(k, 'gone')}")
-        if changes:
-            why = '; '.join(changes[:8]) + (f' (+{len(changes) - 8} more)' if len(changes) > 8 else '')
-        elif now - old.get('notified', 0) >= max_quiet:
-            why = f"no change for {int((now - old.get('notified', 0)) // 60)} min: routine check"
+    elif now - old.get('notified', 0) >= max_quiet:
+        why = f"no change for {int((now - old.get('notified', 0)) // 60)} min: routine check"
     alerts, usage_state = usage_alerts(now, (old or {}).get('usage', {}))
     fresh += alerts
     red, main_state = main_check((old or {}).get('main', {}))
@@ -384,14 +561,22 @@ def main():
     if fresh:
         why = '; '.join(fresh + ([why] if why else []))
     # After the other reasons, so a wake's first words stay what changed.
-    low_fresh, low_standing, pipeline_state = pipeline_check(backlog, (old or {}).get('pipeline', {}))
+    status = load_status()
+    gate_msgs, gate_state_, gate_closed = gate_check(status, (old or {}).get('prGate', {}))
+    if gate_msgs:
+        why = '; '.join(([why] if why else []) + gate_msgs)
+    slot_line, slots_state = slots_check(backlog, status, live_sessions(), (old or {}).get('slots', {}), gate_closed)
+    if slot_line:
+        why = '; '.join(([why] if why else []) + [slot_line])
+    low_fresh, low_standing, pipeline_state = pipeline_check(
+        backlog, (old or {}).get('pipeline', {}), agent_limit(status, CONFIG))
     if low_fresh or (why and low_standing):
         why = '; '.join(([why] if why else []) + low_fresh + low_standing)
     notified = now if why else (old or {}).get('notified', now)
     os.makedirs(os.path.dirname(state_path), exist_ok=True)
     with open(state_path, 'w') as f:
-        json.dump({'snap': snap, 'notified': notified, 'stalls': sorted(stuck), 'usage': usage_state,
-                   'main': main_state, 'pipeline': pipeline_state}, f, indent=1)
+        json.dump({'notified': notified, 'stalls': sorted(stuck), 'reported': dead_keys, 'wake': wake_state, 'usage': usage_state,
+                   'main': main_state, 'pipeline': pipeline_state, 'slots': slots_state, 'prGate': gate_state_}, f, indent=1)
     print(f'NOTIFY {why}' if why else 'QUIET')
 
 

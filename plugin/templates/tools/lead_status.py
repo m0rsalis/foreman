@@ -27,6 +27,12 @@ MIN_READY = 2
 # A dependency in one of these states is done or on its way without the owner;
 # one still defined, in review or blocked is not.
 COMING = ("done", "running", "in_progress", "ready")
+# Without `lanes` the whole backlog is one lane with this id, and its minReady is the agent limit.
+IMPLICIT_LANE = "all"
+DEFAULT_AGENT_CAP = 4
+# A status.json entry in one of these states holds no slot (parked is CLAUDE.md's rule; the rest are the
+# lead's closed records).
+NO_SLOT_STATES = ("parked", "stopped", "merged", "superseded", "removed")
 
 
 def sh(*args):
@@ -126,16 +132,148 @@ def agent_lane(agent, items, lane_ids):
     return fallback
 
 
-def pipeline(data, config=None):
-    """{lane: (ready, to_brief)} for the lanes with a minReady, {} without lanes.
+def pr_gate_settings(config):
+    """(limit, resumeBelow) from `openPrLimit` / `openPrResume` in the config, None when no limit is
+    set: no setting, no gate. A missing or invalid resume falls back to the limit."""
+    limit = (config or {}).get("openPrLimit")
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
+        return None
+    resume = (config or {}).get("openPrResume")
+    if not isinstance(resume, int) or isinstance(resume, bool) or resume <= 0:
+        resume = limit
+    return limit, min(resume, limit)
 
-    ready: status ready, no blockedBy, every dependency in COMING (a slot can
-    take it now or after work already queued). to_brief: status defined and no
-    blockedBy, what the lead can brief next.
+
+def gate_state(settings, open_now, previous):
+    """'open' or 'closed' (None without settings). Closed when the open count reaches the limit; reopens only
+    when it is below resumeBelow, so between the two the previous state holds. A count that could not be
+    read (None) keeps the previous state: it is never read as 0 PRs."""
+    if settings is None:
+        return None
+    limit, resume = settings
+    prev = previous if previous in ("open", "closed") else "open"
+    if open_now is None:
+        return prev
+    if open_now >= limit:
+        return "closed"
+    if open_now < resume:
+        return "open"
+    return prev
+
+
+def gh_json(*args):
+    """`gh <args>` parsed as JSON, None when gh fails or prints no JSON. Every gh call in these tools goes
+    through here. Runs in the caller's directory, where the folder picks the GitHub account through git's
+    credential.username (the owner's `gh` shell function does the same). A bare `gh` in a subprocess
+    does not: it uses the globally active account, which may not see this repo, and then fails."""
+    env = dict(os.environ)
+    try:
+        if not env.get("GH_TOKEN"):
+            user = subprocess.run(["git", "config", "--get-urlmatch", "credential.username", "https://github.com"],
+                                  capture_output=True, text=True, timeout=20).stdout.strip()
+            if user:
+                token = subprocess.run(["gh", "auth", "token", "--user", user],
+                                       capture_output=True, text=True, timeout=20).stdout.strip()
+                if token:
+                    env["GH_TOKEN"] = token
+        out = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60, env=env)
+        if out.returncode != 0:
+            return None
+        return json.loads(out.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def open_prs(fields="number"):
+    """This repo's open PRs (drafts included) as a list of dicts with `fields`; None when they cannot be
+    read, which callers must never show as an empty list."""
+    data = gh_json("pr", "list", "--state", "open", "--limit", "500", "--json", fields)
+    return data if isinstance(data, list) else None
+
+
+def open_pr_count():
+    """How many PRs are open; None when unreadable (never 0, which would reopen the PR gate)."""
+    prs = open_prs()
+    return None if prs is None else len(prs)
+
+
+def print_open_prs():
+    """The OPEN PRS block. An unreadable list says so; only a list that was read and is empty is `none`."""
+    print("\nOPEN PRS")
+    prs = open_prs("number,title,headRefName")
+    if prs is None:
+        print("  cannot read open PRs (gh failed)")
+    elif not prs:
+        print("  none")
+    for p in prs or []:
+        print(f"  #{p.get('number')} {p.get('headRefName')}: {p.get('title')}")
+
+
+def agent_limit(status, config=None):
+    """How many agents may run: `agentLimit` in status.json (the owner's), else `agentCap` in the
+    config, else 4. The one place this number is read; a missing or non-integer value falls through
+    to the next source instead of switching the slot checks off."""
+    for source, key in ((status, "agentLimit"), (config, "agentCap")):
+        value = source.get(key) if isinstance(source, dict) else None
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+    return DEFAULT_AGENT_CAP
+
+
+def ready_items(data):
+    """The backlog items a free slot can start now, in pick order (the owner's priority, then rank):
+    status ready, not blocked, every dependency done or merged. A dependency id that names no item
+    counts as done, as in `pipeline`."""
+    items = [i for i in (data or {}).get("items", []) if isinstance(i, dict)]
+    status = {i.get("id"): norm_status(i.get("status")) for i in items}
+    out = [i for i in items
+           if norm_status(i.get("status")) == "ready" and not i.get("blockedBy")
+           and all(status.get(d, "done") in ("done", "merged") for d in i.get("dependsOn") or [])]
+    out.sort(key=lambda i: (i["priority"] if isinstance(i.get("priority"), (int, float)) else float("inf"),
+                            i.get("rank", 1_000_000)))
+    return out
+
+
+def to_brief_count(data):
+    """Items the lead can brief next: status defined, not blocked. A status this code does not know
+    (needs_judgment, say) counts as neither ready nor to brief."""
+    return sum(1 for i in (data or {}).get("items", [])
+               if isinstance(i, dict) and norm_status(i.get("status")) == "defined" and not i.get("blockedBy"))
+
+
+def session_alive(session):
+    """A background session from `claude agents --json --all` with a process that is not finished."""
+    return bool(session) and session.get("state") not in ("done", "stopped") and bool(session.get("pid"))
+
+
+def running_agents(listed, sessions, ignored=()):
+    """The status.json entries that hold a slot: not in a NO_SLOT_STATES state, not the heartbeat or a
+    probe, and, when the entry names a session, that session alive (on either account). An entry
+    without a sessionName (an in-process agent) counts while it is listed."""
+    out = []
+    for e in listed if isinstance(listed, list) else []:
+        if not isinstance(e, dict) or str(e.get("state", "")).lower() in NO_SLOT_STATES:
+            continue
+        name = e.get("sessionName")
+        if name and name.startswith(tuple(ignored)):
+            continue
+        if name and not session_alive(sessions.get(name)):
+            continue
+        out.append(e)
+    return out
+
+
+def pipeline(data, config=None):
+    """{lane: (ready, to_brief)} for the lanes with a minReady; {"all": (ready, to_brief)} without lanes.
+
+    With lanes: ready is status ready, no blockedBy, every dependency in COMING (a slot can
+    take it now or after work already queued); to_brief is status defined and no
+    blockedBy, what the lead can brief next. Without lanes: the whole backlog is the
+    one lane `all`, counted by ready_items and to_brief_count.
     """
     lanes = lane_defs(data, config)
     if not lanes:
-        return {}
+        return {IMPLICIT_LANE: (len(ready_items(data)), to_brief_count(data))}
     items = [i for i in (data or {}).get("items", []) if isinstance(i, dict)]
     ids = [lane["id"] for lane in lanes]
     status = {i.get("id"): norm_status(i.get("status")) for i in items}
@@ -152,9 +290,12 @@ def pipeline(data, config=None):
     return {lane: tuple(v) for lane, v in out.items()}
 
 
-def pipeline_alerts(data, config=None):
-    """{lane: line} for each lane under its minReady ready items."""
+def pipeline_alerts(data, config=None, limit=None):
+    """{lane: line} for each lane under its minReady ready items. Without lanes the lane `all` has
+    `limit` (agent_limit's value, which the caller passes; the config's cap or 4 when it does not)."""
     minimum = {lane["id"]: lane["minReady"] for lane in lane_defs(data, config)}
+    if not minimum:
+        minimum = {IMPLICIT_LANE: limit if limit is not None else agent_limit(None, config)}
     alerts = {}
     for lane, (ready, to_brief) in pipeline(data, config).items():
         if ready >= minimum[lane]:
@@ -313,7 +454,7 @@ def main():
         except ValueError:
             pass
 
-    cap = status.get("agentLimit", config.get("agentCap", 4))
+    cap = agent_limit(status, config)
     print(f"status.json updated {status.get('updated', '?')}; agent cap {cap}; owner {owner}")
     if status.get("priority"):
         print(f"priority: {status['priority']}")
@@ -343,6 +484,23 @@ def main():
     summary = lane_summary(backlog, agents, config)
     if summary:
         print(f"  {summary}")
+    used = len(running_agents(agents, sessions, (heartbeat, "ops-probe")))
+    free = max(cap - used, 0)
+    settings = pr_gate_settings(config)
+    open_now = open_pr_count() if settings else None
+    recorded = (status.get("prGate") or {}).get("state") if isinstance(status.get("prGate"), dict) else None
+    gate = gate_state(settings, open_now, recorded)
+    advice = ""
+    if free and gate == "closed":
+        advice = "; gate closed: fix rounds only"
+    elif free and ready_items(backlog):
+        advice = f"; next: {ready_items(backlog)[0].get('id')}"
+    print(f"  SLOTS {used} of {cap} used{f', {free} FREE' if free else ''}, "
+          f"{len(ready_items(backlog))} ready, {to_brief_count(backlog)} to brief{advice}")
+    if settings:
+        count = f"{open_now} open" if open_now is not None else "cannot read open PRs"
+        note = f" (status.json records {recorded}: the lead updates it)" if recorded and recorded != gate else ""
+        print(f"  PRS {count} of {settings[0]}, resume below {settings[1]}, gate {gate}{note}")
 
     print("\nBACKGROUND SESSIONS of this repo (claude agents --json --all)")
     known = {a.get("sessionName") or a.get("name") for a in agents}
@@ -390,10 +548,7 @@ def main():
     if not status.get("signoff"):
         print("  nothing")
 
-    prs = sh("gh", "pr", "list", "--state", "open", "--json", "number,title,headRefName",
-             "--jq", '.[] | "  #\\(.number) \\(.headRefName): \\(.title)"')
-    print("\nOPEN PRS")
-    print(prs or "  none (or gh is not available)")
+    print_open_prs()
 
 
 if __name__ == "__main__":

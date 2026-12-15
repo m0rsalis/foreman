@@ -13,9 +13,10 @@ It came out of a long project run this way (about twenty merged PRs a day with u
 | **Lead routines** (skills) | `/foreman:restore`, `/foreman:checkpoint`, `/foreman:check-in`, `/foreman:brief`, `/foreman:start-agent`, `/foreman:revive`, `/foreman:merge`. The lead follows them without being told. |
 | **Queue** (`tools/foreman/queue.sh <lock> <cmd>`) | FIFO locks shared by every session and worktree for anything there is one of (a test database, a simulator, the full check). Time limits that kill the whole job, stale locks that clear themselves, no overlap even when two waiters race. |
 | **Full check** (`tools/foreman/fullcheck.sh`) | Your check command(s) through the queue, one final `FULLCHECK:` line, a history line for the panel. Agents merge only on green. |
-| **Heartbeat** | A tiny Haiku background session that runs `needs_lead.py` every 30 minutes and messages the lead only when something needs it (an agent finished, stalled or stopped, a free slot with a ready brief, a red main check, a lane short of briefs), so agents stopped by a usage limit are revived and free slots are filled while you are away. |
+| **Heartbeat** | A tiny Haiku background session that runs `needs_lead.py` every 30 minutes and messages the lead only for what it must act on (an agent that stopped without filing a report, a stall, a free slot, too few ready briefs, a usage threshold, a red main check, a new line in a log named in `wakeOn`), so agents stopped by a usage limit are revived and free slots are filled while you are away, and a quiet hour costs the lead nothing. |
 | **Suite cache** | A `fullCheck` step with a `cache` entry is skipped when its inputs did not change since a green run, so a docs-only PR does not rerun the test suite. `main_fullcheck.sh` checks `origin/main` forced, in its own worktree. |
 | **Lanes** (optional) | Parallel areas with their own agent cap and owned paths; the panel and `lead_status.py` show each against its cap and warn when too few briefs are ready. |
+| **Open-PR gate, review bot, tracker, designer** (optional) | No new work at N open PRs until the count drops below M; rules that batch work into bigger PRs when a rate-limited review bot reviews them; one tracker item per agent session; a fourth agent tier for mockups and design documents. |
 | **Second account and usage** (optional) | Background agents on a second Claude account (`claude-agents.sh`) so their usage limit is not the lead's; a status line records each account's limits and the panel shows them as gauges. |
 | **`quiet.sh`** | Runs a long command with its output in a log and prints only the failing lines and the tail. |
 
@@ -23,7 +24,8 @@ It came out of a long project run this way (about twenty merged PRs a day with u
 
 - **Background sessions** (`claude --bg`) survive the lead's context clears and run in their own worktrees, so a clear or a crash of the lead loses nothing.
 - **The record is files, not the conversation**: `tmp/ops/status.json`, `backlog.json`, `lead-notes.md`, briefs and reports. Any fresh lead session restores from them in a minute.
-- **Model per difficulty**: Opus for the hard parts, Sonnet for well-specified work, Haiku for checking, merging and waiting. Cheaper and faster than one model for everything.
+- **Model per difficulty**: Opus for the hard parts (and a brief that picks it says why), Sonnet for well-specified work, Haiku for checking, merging and waiting. Cheaper and faster than one model for everything.
+- **The lead is woken and speaks only when it matters**: the heartbeat wakes it for what it must act on, it messages the owner for three things (a delivered increment, a decision, a problem), and its own background jobs report through a log the heartbeat reads instead of a monitor.
 - **One queue for shared resources** and a **merge order**: parallel agents stop starving each other.
 
 ## Requirements
@@ -36,7 +38,7 @@ It came out of a long project run this way (about twenty merged PRs a day with u
 
 ## Install
 
-The repository is private: you need read access to `m0rsalis/foreman` and `gh auth login` (or git credentials) that can fetch it.
+The repository is public: `m0rsalis/foreman`.
 
 In a shell, inside the repo you want to run this way:
 
@@ -69,7 +71,7 @@ It asks once for the owner's name, the lead session's name, the agent cap, the f
 | Where | What | On a rerun |
 |---|---|---|
 | `.claude/foreman.json` | Settings (below) | Only the keys you pass as flags change |
-| `.claude/agents/<slug>-engineer.md`, `-implementer.md`, `-checker.md` | Opus, Sonnet, Haiku agent definitions | Updated if untouched, kept if you edited them |
+| `.claude/agents/<slug>-engineer.md`, `-implementer.md`, `-checker.md` (and `-designer.md` with `--designer`) | Opus, Sonnet, Haiku (and Opus) agent definitions, each with a `tools:` list | Updated if untouched, kept if you edited them |
 | `tools/foreman/` | `queue.sh`, `queue_lock.py`, `queue_run.py`, `fullcheck.sh`, `suite_cache.py`, `steps_json.sh`, `main_fullcheck.sh`, `run_action.sh`, `lead_status.py`, `needs_lead.py`, `quiet.sh`, `claude-agents.sh`, `statusline.py`, `usage_write.py`, `usage_show.py`, `ops_config.py`, `heartbeat.md`, `README.md` | Same |
 | `CLAUDE.md` | The rules, between `<!-- foreman:begin -->` and `<!-- foreman:end -->`; the rest of the file is yours | The section: same |
 | `.claude/foreman-files.json` | What the init wrote last (how it knows what you edited) | Kept in step |
@@ -111,9 +113,14 @@ Shared (commit it). `tmp/ops/config.json`, if present, overrides any key on this
 | `lanes` | none | `[{"id", "label", "cap", "owns": [paths], "minReady"}]`; `lanes` in `tmp/ops/backlog.json` wins. `minReady` defaults to 2 (0 for `flex`) |
 | `agentsAccount`, `claude`, `accounts` | false, `claude`, none | Background agents on a second account (`tools/foreman/claude-agents.sh`); the `claude` command to use |
 | `usage`, `autoCompactWindow` | false, 300000 | The usage gauges and their status line; the auto-compact window written to `.claude/settings.json` (a task that needs more gets `--autocompact <size>` on its launch command) |
+| `wakeOn` | `[{"path": "tmp/logs/lead-jobs.log", "pattern": "^DONE \|^FAILED "}]` | Logs whose new matching lines wake the lead through the heartbeat (up to 3 lines per log per wake). The default is the lead's own job log: a lead background job ends by appending `DONE <job> <summary path>` or `FAILED ...` there |
+| `openPrLimit`, `openPrResume` | none (no gate) | The open-PR gate (`--pr-gate 10:5`): at `openPrLimit` open PRs (drafts counted) the lead starts no new work, and starts again only below `openPrResume` |
+| `reviewBot` | none | The name of a rate-limited review bot (`--review-bot`): the rules batch work into bigger PRs, and agents leave its commands to the lead |
+| `tracker` | none | A tracker key pattern (`--tracker ABC-####`): one tracker item per agent session, created by the lead before the start, carried in every commit and the PR |
+| `designer` | false | The fourth agent tier, `<slug>-designer` (`--designer`) |
 | `mergeBy`, `mergeMethod` | `agent`, `merge` | Who merges a PR on a green full check: `agent` (each agent merges its own) or `lead` (agents report the PR ready; the lead merges). The method: `merge`, `squash` or `rebase` (`gh pr merge --<method>`) |
 
-Rerun `/foreman:init` after changing `owner`, `lead`, `slug`, `locks`, `mergeBy`, `mergeMethod`, `previews` or the check, so the CLAUDE.md section and the agent files follow.
+Rerun `/foreman:init` after changing `owner`, `lead`, `slug`, `locks`, `mergeBy`, `mergeMethod`, `previews`, `tracker`, `reviewBot`, `openPrLimit`, `designer` or the check, so the CLAUDE.md section and the agent files follow.
 
 ## A day in the life
 
@@ -121,14 +128,23 @@ Rerun `/foreman:init` after changing `owner`, `lead`, `slug`, `locks`, `mergeBy`
 2. **The lead writes the brief** (`/foreman:brief`): the owner's words, files to read, state inherited, what to build, tests, branch, report format. The item turns `ready`. The panel shows it with a `next` chip when it is first in line.
 3. **A slot opens** (agents under the cap): the lead picks the best ready item (the owner's priority beats the lead's rank; dependencies done) and starts an agent (`/foreman:start-agent`): `claude --bg -w <task> --agent <slug>-engineer ...`. A card appears on the panel.
 4. **The agent builds** in its worktree, runs `fullcheck.sh` (queued behind the others), merges on green and messages the lead one line per merge (with `mergeBy: "lead"` it reports the PR ready instead, and the lead merges). Things only the owner can judge (a look, a decision) go into `status.json` as sign-off items and show under "Waiting for <owner>".
-5. **The lead merges and cleans up** (`/foreman:merge`): files the report, marks the item done, stops and removes the session and its worktree, deletes the branch, fills the slot. A branch merged with `merge` goes with `git branch -d`; after a `squash` or `rebase` merge `-d` always refuses (the branch is never an ancestor of the new commits), so the lead uses `git branch -D` once `gh pr view <n> --json state,mergedAt` shows `MERGED` and a `mergedAt`, never on ancestry and never for a closed PR.
-6. **Every 30 minutes the heartbeat checks in** (`/foreman:check-in`): revives agents a usage limit stopped, nudges stalled ones, fills free slots. At every change the lead checkpoints (`/foreman:checkpoint`) so a fresh session can restore (`/foreman:restore`).
+5. **The lead merges and cleans up** (`/foreman:merge`): files the report, marks the item done, stops and removes the session and its worktree, deletes the branch, fills the slot. A branch merged with `merge` goes with `git branch -d`; after a `squash` or `rebase` merge `-d` always refuses (the branch is never an ancestor of the new commits), so the lead uses `git branch -D` only when `gh pr view <n> --json state,mergedAt,headRefOid` shows `MERGED` with a `mergedAt` and the branch's local tip is that `headRefOid` (a branch reused for a newer PR, or committed to after the merge, has moved past it and is kept), never on ancestry and never for a closed PR. The exact command is in the merge skill and the CLAUDE.md section.
+6. **Every 30 minutes the heartbeat looks** and wakes the lead (`/foreman:check-in`) only when something needs it: an agent a usage limit stopped, a stalled one, a free slot, too few ready briefs. Ready briefs stay at or above the agent limit, so a free slot is filled at once. At every change the lead checkpoints (`/foreman:checkpoint`) so a fresh session can restore (`/foreman:restore`).
+
+## Gotchas with background sessions
+
+- **A background session can stop silently**: an expired CLI login, a machine that slept, or an `--agent` whose definition exists only in a worktree (not in the main checkout). Read its job state (`claude agents --json --all`) and the tail of its transcript, not the spinner.
+- **`claude rm` of a `-w` session removes its worktree**, even while a later agent works there. Remove an old session only when no agent uses its worktree.
+- **Removing a worktree deletes its untracked files**, read-only output and previews included: copy out what the report names first.
+- **The session scratchpad is wiped on reboot**: the lead's helper scripts go in `tmp/ops/lead-scripts/`.
+- **Every `status.json` agent entry needs a `name`**, or `lead_status.py` prints `None` for it; `startedAt` lets the heartbeat tell a fresh report from an old one.
+- **The heartbeat's cron expires after 7 days**: restart it weekly.
+- **An agent's `tools:` list is the whole of what it can call.** A tool it needs and lacks (an MCP server's, say) goes into its definition; an edited definition then shows `kept` on the next init.
 
 ## Share it
 
-The repo is private. To give someone the kit:
+The repo is public: anyone can follow Install above.
 
-- **Repo access:** add them as a collaborator (`gh api -X PUT repos/m0rsalis/foreman/collaborators/<their-github-name> -f permission=pull`, or GitHub's Settings, Collaborators). They then follow Install above.
 - **Or a copy:** they can add a local folder as the marketplace: `claude plugin marketplace add /path/to/foreman --scope local`.
 
 ## Upgrading from ops-kit (before 0.3.0)
@@ -154,6 +170,19 @@ claude plugin update foreman@foreman --scope local
 ```
 
 Then `/reload-plugins` (or a new session) and `/foreman:init` again to take new versions of the scripts and rules (files you edited are kept and the new versions shown).
+
+### 0.5.0: from a production lead repo
+
+What a long-running lead repo learned, made general:
+
+- **The heartbeat wakes the lead only for what it must act on.** `needs_lead.py` no longer wakes on every change of an agent's state, the open PRs or the backlog (the lead does those itself). It wakes for an agent listed in `status.json` that stopped, finished or lost its process **without filing a report** since its `startedAt`; a stall; a usage threshold; a red main check; a **free slot** (`slot free: 1 of 4 running; next ready: B-12`), repeated while something is ready; too few ready briefs, now also **without lanes** (the whole backlog is the lane `all`, its minimum the agent limit); new lines in a **`wakeOn`** log; or six quiet hours (was two).
+- **`lead_status.py`** prints a `SLOTS` line (used of the limit, FREE, ready, to brief, next) and, with a gate, a `PRS` line; an unreadable PR list says `cannot read open PRs`, never `none`. Its `gh` calls pick the GitHub account the folder's git config names (`credential.username`), so a machine signed in to two accounts reads the right repo.
+- **New rules in the CLAUDE.md section**: keep every slot full (ready briefs at or above the agent limit); builds run as background sessions, never in-process sub-agents; agents start with only the tools they use (`tools:` in each definition, the checker also with the cron tools); a brief that picks Opus names its reason; the lead messages the owner for three things only and ends every other turn with "Nothing for you."; the lead runs no log monitors (its jobs append `DONE`/`FAILED` lines to `tmp/logs/lead-jobs.log`, read through `wakeOn`); never wait for a scheduled run; the lead's helpers live in `tmp/ops/lead-scripts/`.
+- **Optional settings**: `openPrLimit`/`openPrResume` (`--pr-gate`), `reviewBot`, `tracker`, `designer`. Each off by default; with all of them off the agent files differ from 0.4 only by the rules above.
+- **Skills** follow: check-in starts the next ready item on a free slot and briefs the next milestone when briefs run low; checkpoint keeps ready items at or above the cap and requires `name` on agent entries; start-agent records `name` and uses the second-account wrapper with `agentsAccount`.
+- Includes 0.4.2 (a squash- or rebase-merged branch is force-deleted only when its tip is the merged head).
+
+**Taking it in a repo set up with 0.4.x**: update the plugin as above and run `/foreman:init`. Files you never edited are updated in place: `needs_lead.py`, `lead_status.py`, `heartbeat.md`, the tools README, the agent tiers and the CLAUDE.md section. Files you edited are reported `kept`, and the kit's version waits in `tmp/ops/init-pending/<path>` (the section in `tmp/ops/init-pending/CLAUDE.md.foreman-section.md`) for you to merge by hand or take with `--force <path>`. `.claude/foreman.json` gains `wakeOn`, `tracker`, `reviewBot` and `designer` with their defaults; nothing in `tmp/ops/` is rewritten. The heartbeat needs no restart: it runs the updated `needs_lead.py` at its next fire, which keeps the parts of its state file it still uses. That first run wakes the lead once for each agent in `status.json` that has ended without a report since its `startedAt`. Add `name` and `startedAt` to the agent entries in `tmp/ops/status.json` if they lack them.
 
 ## Uninstall
 
