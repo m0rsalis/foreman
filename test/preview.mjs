@@ -1,7 +1,9 @@
 // Prints the ops pane as text from the live files, the way the mod reads
-// them, so the panel can be checked without Claude Code:
-//   node --experimental-strip-types test/preview.mjs [repo]
-// The repo defaults to the main checkout of the current directory.
+// them, so the panel can be checked without Claude Code (read-only: it runs
+// the same readers, gh included):
+//   node --experimental-strip-types test/preview.mjs [repo] [--expand]
+// The repo defaults to the main checkout of the current directory; --expand
+// opens every folded part (agents, PR rows, backlog, machinery).
 
 import { execFile } from 'node:child_process'
 import { access, readdir, readFile, stat } from 'node:fs/promises'
@@ -32,21 +34,35 @@ const io = {
       })),
     ),
   mtimeMs: async path => (await stat(path)).mtimeMs,
+  stat: async path => {
+    try {
+      const st = await stat(path)
+      return { size: st.size, mtimeMs: st.mtimeMs }
+    } catch (err) {
+      if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return null
+      throw err
+    }
+  },
+  now: async () => Date.now(),
   run,
   agentLocksEnv: async () => process.env.OPS_AGENT_LOCKS,
   homeEnv: async () => process.env.HOME,
 }
 
-let repo = process.argv[2]
+const args = process.argv.slice(2)
+const isExpanded = args.includes('--expand')
+let repo = args.find(a => a !== '--expand') || undefined
 const common = (await run(['/usr/bin/git', 'rev-parse', '--path-format=absolute', '--git-common-dir'], repo ?? process.cwd())).stdout.trim()
 repo = common.endsWith('/.git') ? common.slice(0, -'/.git'.length) : (repo ?? process.cwd())
 const maybe = path => readFile(path, 'utf8').catch(() => null)
 const config = parseConfig(await maybe(`${repo}/${PROJECT_CONFIG}`), await maybe(`${repo}/${LOCAL_CONFIG}`))
-const snapshot = await collect(io, { repo, config, nowMs: Date.now(), isForced: true }, newCache())
+const snapshot = await collect(io, { repo, config, nowMs: Date.now() }, newCache())
+snapshot.atMs = Date.now()
 const noop = () => {}
+const folds = isExpanded ? { agents: true, prs: true, backlog: true, machinery: true } : null
 const tree = renderPanel(
   textUi,
-  { snapshot, isConfirming: false, notice: null, problem: null },
-  { refresh: noop, askAction: noop, confirmAction: noop, cancelAction: noop, openPreviews: noop },
+  { snapshot, isConfirming: false, notice: null, problem: null, folds },
+  { refresh: noop, askAction: noop, confirmAction: noop, cancelAction: noop, openPreviews: noop, toggle: noop },
 )
 console.log(toText(tree).join('\n'))

@@ -34,5 +34,5 @@ lint: ## shellcheck, Python, plugin validate, word and style scans
 typecheck: ## The hooks module against Claude Code's API declarations
 	bash test/typecheck.sh
 
-preview: ## Print the pane as text for the repo in REPO (default: this one)
-	node --experimental-strip-types --no-warnings test/preview.mjs $(REPO)
+preview: ## Print the pane as text for the repo in REPO (default: this one); EXPAND=1 opens every folded part
+	node --experimental-strip-types --no-warnings test/preview.mjs $(REPO) $(if $(EXPAND),--expand)
