@@ -34,7 +34,9 @@ hits=$(grep -rniE "$words" plugin test README.md --exclude=lint.sh | grep -v '"a
 check "no project-specific words" "$hits" ""
 
 # Writing style: no em dashes or double dashes as punctuation in prose.
-hits=$(grep -rn --include='*.md' --include='*.ts' --include='*.py' --include='*.sh' --include='*.mjs' --include='*.json' --exclude=lint.sh -e "$(printf '\342\200\224')" README.md plugin test || true)
+# plugin/.claude-plugin/types/ is the engine's own API, written there when it
+# loads the plugin (gitignored, not ours to restyle).
+hits=$(grep -rn --include='*.md' --include='*.ts' --include='*.py' --include='*.sh' --include='*.mjs' --include='*.json' --exclude=lint.sh -e "$(printf '\342\200\224')" README.md plugin test | grep -v '^plugin/\.claude-plugin/types/' || true)
 check "no em dashes" "$hits" ""
 hits=$(grep -rnE --include='*.md' -e '[a-z] -- [a-z]' README.md plugin || true)
 check "no double dashes as punctuation" "$hits" ""
