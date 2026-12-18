@@ -115,7 +115,8 @@ Shared (commit it). `tmp/ops/config.json`, if present, overrides any key on this
 | `usage`, `autoCompactWindow` | false, 300000 | The usage gauges and their status line (with `usage` off the panel shows no usage chip and reads no usage file); the auto-compact window written to `.claude/settings.json` (a task that needs more gets `--autocompact <size>` on its launch command) |
 | `wakeOn` | `[{"path": "tmp/logs/lead-jobs.log", "pattern": "^DONE \|^FAILED "}]` | Logs whose new matching lines wake the lead through the heartbeat (up to 3 lines per log per wake). The default is the lead's own job log: a lead background job ends by appending `DONE <job> <summary path>` or `FAILED ...` there |
 | `openPrLimit`, `openPrResume` | none (no gate) | The open-PR gate (`--pr-gate 10:5`): at `openPrLimit` open PRs (drafts counted) the lead starts no new work, and starts again only below `openPrResume` |
-| `reviewBot` | none | The name of a rate-limited review bot (`--review-bot`): the rules batch work into bigger PRs, and agents leave its commands to the lead |
+| `prSize` | `{"lines": 400, "files": 15}` | The PR-size guideline (`--pr-size 400:15`), used only while `reviewBot` is unset: one backlog item, one branch, one PR, split by meaning; a bigger PR says why in its description; stacked PRs where the host allows them |
+| `reviewBot` | none | The name of a rate-limited review bot (`--review-bot`), which replaces the `prSize` rule: the rules batch work into bigger PRs, and agents leave its commands to the lead |
 | `reviewBotLogin` | guessed from `reviewBot` | The bot's GitHub login with its `[bot]` suffix, for the panel's review rounds. Guessed for CodeRabbit (`coderabbitai[bot]`) and Copilot (`copilot-pull-request-reviewer[bot]`); set it for any other bot. Without a login the panel shows no rounds and no Review or Fix-by-bot stages |
 | `reviewQueue` | none | `{"path": "tmp/ops/review-queue.tsv", "log": "tmp/ops/review-queue.log"}`: the file of PRs waiting for the review bot, and the log of the job that feeds it (format below). Without it no PR is in the Queue or Held stage |
 | `panel` | `{"backlog": "line", "previewsHours": 24, "prRows": 10}` | `backlog`: `line` shows one line, `list` starts the backlog expanded. `previewsHours`: older previews are not listed. `prRows`: PRs shown before "N more" |
@@ -123,7 +124,7 @@ Shared (commit it). `tmp/ops/config.json`, if present, overrides any key on this
 | `designer` | false | The fourth agent tier, `<slug>-designer` (`--designer`) |
 | `mergeBy`, `mergeMethod` | `agent`, `merge` | Who merges a PR on a green full check: `agent` (each agent merges its own) or `lead` (agents report the PR ready; the lead merges). The method: `merge`, `squash` or `rebase` (`gh pr merge --<method>`) |
 
-Rerun `/foreman:init` after changing `owner`, `lead`, `slug`, `locks`, `mergeBy`, `mergeMethod`, `previews`, `tracker`, `reviewBot`, `openPrLimit`, `designer` or the check, so the CLAUDE.md section and the agent files follow.
+Rerun `/foreman:init` after changing `owner`, `lead`, `slug`, `locks`, `mergeBy`, `mergeMethod`, `previews`, `tracker`, `reviewBot`, `openPrLimit`, `prSize`, `designer` or the check, so the CLAUDE.md section and the agent files follow.
 
 ## The Ops panel
 
@@ -223,6 +224,10 @@ claude plugin update foreman@foreman --scope local
 ```
 
 Then `/reload-plugins` (or a new session) and `/foreman:init` again to take new versions of the scripts and rules (files you edited are kept and the new versions shown).
+
+### 0.7.0: small PRs when no review bot limits them
+
+The batching rule ("batch work into bigger PRs") exists only because a rate-limited bot reviews one PR at a time. The init now writes exactly one of two rules: with `reviewBot` set, the batching rule as before; without it, a `pr-size` rule: one backlog item, one branch, one PR, split by meaning, about 400 changed lines and 15 authored files (`prSize`, `--pr-size LINES:FILES`), a bigger PR says why in its description, and PRs are stacked where the host allows it. **What changes for a consumer**: a repo with `reviewBot` set sees no change; a repo without one gets the new rule in its CLAUDE.md section at the next `/foreman:init` (an edited section is kept and the new one waits in `tmp/ops/init-pending/`).
 
 ### 0.6.0: the Ops panel rebuilt
 
