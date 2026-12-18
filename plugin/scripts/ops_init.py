@@ -6,7 +6,7 @@
                 [--lanes core:1:src/core+docs,ui:2,flex:1] [--agents-account | --no-agents-account]
                 [--main-branch NAME] [--no-main-check] [--usage] [--compact-window TOKENS]
                 [--merge-by agent|lead] [--merge-method merge|squash|rebase]
-                [--pr-gate LIMIT[:RESUME]] [--tracker PATTERN] [--review-bot NAME]
+                [--pr-gate LIMIT[:RESUME]] [--pr-size LINES:FILES] [--tracker PATTERN] [--review-bot NAME]
                 [--designer | --no-designer] [--tools-dir DIR] [--force PATH ...] [--dry-run] [--json]
 
 Writes, in the checkout that holds PATH (default: the current directory):
@@ -471,6 +471,27 @@ def parse_pr_gate(text):
     return limit, resume
 
 
+PR_SIZE_DEFAULT = (400, 15)
+
+
+def parse_pr_size(text):
+    """`400:15` -> (400, 15): the guideline for one PR, in changed lines and authored files."""
+    m = re.match(r"^\s*(\d+)\s*:\s*(\d+)\s*$", text or "")
+    if not m or int(m.group(1)) <= 0 or int(m.group(2)) <= 0:
+        raise SystemExit(f"ops_init: --pr-size {text!r} must be LINES:FILES, positive integers")
+    return int(m.group(1)), int(m.group(2))
+
+
+def pr_size_settings(config):
+    """(lines, files) from `prSize`, the defaults for an absent or malformed value."""
+    size = config.get("prSize")
+    if isinstance(size, dict):
+        lines, files = size.get("lines"), size.get("files")
+        if all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in (lines, files)):
+            return lines, files
+    return PR_SIZE_DEFAULT
+
+
 def optional_values(config):
     """The CLAUDE.md rules and agent-file sentences of the optional settings (`tracker`, `reviewBot`,
     `openPrLimit`). An empty rule drops its line from the section; an empty sentence leaves the agent
@@ -479,7 +500,8 @@ def optional_values(config):
     bot = str(config.get("reviewBot") or "").strip()
     gate = config.get("openPrLimit")
     out = {"TRACKER": tracker, "REVIEW_BOT": bot, "TRACKER_AGENT": "", "REVIEW_AGENT": "",
-           "TRACKER_RULE": "", "REVIEW_RULE": "", "PR_GATE_RULE": "", "PR_LIMIT": "", "PR_RESUME": ""}
+           "TRACKER_RULE": "", "REVIEW_RULE": "", "PR_SIZE_RULE": "", "PR_GATE_RULE": "", "PR_LIMIT": "",
+           "PR_RESUME": "", "PR_LINES": "", "PR_FILES": ""}
     if tracker:
         out["TRACKER_RULE"] = "tracker"
         out["TRACKER_AGENT"] = (" Each commit, the PR title and the PR body carry the tracker key your brief gives you "
@@ -488,6 +510,9 @@ def optional_values(config):
         out["REVIEW_RULE"] = "review-bot"
         out["REVIEW_AGENT"] = (f" PRs here are reviewed by {bot} and the lead spends its reviews: open the PR as a draft "
                                f"when {bot} reviews a PR as it leaves draft, and never post {bot} commands yourself.")
+    else:
+        # Exactly one of the two PR-size rules: `review-bot` batches for a rate-limited bot, `pr-size` splits.
+        out.update(PR_SIZE_RULE="pr-size", PR_LINES=pr_size_settings(config)[0], PR_FILES=pr_size_settings(config)[1])
     if isinstance(gate, int) and not isinstance(gate, bool) and gate > 0:
         resume = config.get("openPrResume")
         resume = resume if isinstance(resume, int) and not isinstance(resume, bool) and 0 < resume <= gate else gate
@@ -547,6 +572,7 @@ def main(argv=None):
     p.add_argument("--merge-by", choices=MERGE_BY)
     p.add_argument("--merge-method", choices=MERGE_METHODS)
     p.add_argument("--pr-gate")
+    p.add_argument("--pr-size")
     p.add_argument("--tracker")
     p.add_argument("--review-bot")
     p.add_argument("--designer", action=argparse.BooleanOptionalAction)
@@ -631,6 +657,11 @@ def main(argv=None):
             config.pop("openPrResume", None)
         else:
             config["openPrLimit"], config["openPrResume"] = parse_pr_gate(a.pr_gate)
+    if a.pr_size is not None:
+        if a.pr_size.strip() in ("", "0", "off"):
+            config.pop("prSize", None)
+        else:
+            config["prSize"] = dict(zip(("lines", "files"), parse_pr_size(a.pr_size)))
     if not SLUG.match(str(config["slug"])):
         raise SystemExit(f"ops_init: slug {config['slug']!r} must be lowercase letters, digits and dashes")
     for key, allowed in (("mergeBy", MERGE_BY), ("mergeMethod", MERGE_METHODS)):
@@ -679,7 +710,7 @@ def main(argv=None):
     values["ACCOUNTS_RULE"] = rule("accounts", values) if config.get("agentsAccount") else ""
     values["LANES_RULE"] = rule("lanes", values) if lanes_text(config).startswith("Lanes:") else rule("tracks", values)
     values["USAGE_RULE"] = rule("usage", values) if config.get("usage") else ""
-    for key in ("TRACKER_RULE", "REVIEW_RULE", "PR_GATE_RULE"):
+    for key in ("TRACKER_RULE", "REVIEW_RULE", "PR_SIZE_RULE", "PR_GATE_RULE"):
         values[key] = rule(values[key], values) if values[key] else ""
     values["MAINCHECK"] = (
         f"`{tools}/main_fullcheck.sh` is the safety net: a forced check of `origin/{config['mainBranch']}` in its own detached worktree "
@@ -700,7 +731,7 @@ def main(argv=None):
             text = render(text, values)
         run.managed(f"{tools}/{name}", text, mode)
     section = template("claude-section.md")
-    for key in ("ACCOUNTS_RULE", "USAGE_RULE", "TRACKER_RULE", "REVIEW_RULE", "PR_GATE_RULE"):
+    for key in ("ACCOUNTS_RULE", "USAGE_RULE", "TRACKER_RULE", "REVIEW_RULE", "PR_SIZE_RULE", "PR_GATE_RULE"):
         if not values[key]:
             section = section.replace("{{%s}}\n" % key, "")
     run.claude_md(re.sub(r"[ \t]+\n", "\n", render(section, values)))

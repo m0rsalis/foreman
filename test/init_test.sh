@@ -484,6 +484,7 @@ oinit >/dev/null
 sect0=$(cat "$opt/CLAUDE.md"); eng=$(cat "$opt/.claude/agents/demo-engineer.md")
 check "optional off: no gate rule" "$(grep -c 'open PRs, again only below' "$opt/CLAUDE.md")" 0
 check "optional off: no review-bot rule" "$(grep -c 'Batch work into bigger PRs' "$opt/CLAUDE.md")" 0
+contains "pr-size: no review bot gives the small-PR rule with the defaults" "$sect0" "**One backlog item, one PR, split by meaning** (\`prSize\` in \`.claude/foreman.json\`; this rule applies only while \`reviewBot\` is unset, otherwise the batching rule does). One item gets one brief, one branch and one PR. Keep a PR to about 400 changed lines and 15 authored files"
 check "optional off: no tracker rule" "$(grep -c 'One tracker item per agent session' "$opt/CLAUDE.md")" 0
 check "optional off: no designer file" "$(test -e "$opt/.claude/agents/demo-designer.md" && echo yes || echo no)" no
 check "optional off: no tracker sentence" "$(grep -c 'tracker key' "$opt/.claude/agents/demo-engineer.md")" 0
@@ -503,12 +504,15 @@ out=$(oinit --pr-gate 10:5 --tracker 'ABC-####' --review-bot 'the bot' --designe
 contains "optional on: designer created" "$out" "created   .claude/agents/demo-designer.md"
 sect=$(cat "$opt/CLAUDE.md")
 contains "optional on: gate rule" "$sect" "**No new work at 10 open PRs, again only below 5**"
-contains "optional on: review-bot rule" "$sect" "**Batch work into bigger PRs** (\`reviewBot\` in \`.claude/foreman.json\`: the bot)"
+contains "optional on: review-bot rule" "$sect" "**Batch work into bigger PRs** (\`reviewBot\` in \`.claude/foreman.json\`: the bot; this rule applies only while \`reviewBot\` is set, otherwise the small-PR rule does)"
 contains "optional on: tracker rule" "$sect" "**One tracker item per agent session** (\`tracker\` in \`.claude/foreman.json\`: \`ABC-####\`)"
 contains "optional on: designer named in the tiers" "$sect" "\`demo-designer\` (Opus) for design questions"
 contains "optional on: tracker sentence" "$(cat "$opt/.claude/agents/demo-engineer.md")" "carry the tracker key your brief gives you (\`ABC-####\`)"
 contains "optional on: review sentence" "$(cat "$opt/.claude/agents/demo-implementer.md")" "PRs here are reviewed by the bot"
 check "optional on: config" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["openPrLimit"], d["openPrResume"], d["tracker"], d["reviewBot"], d["designer"])' "$opt/.claude/foreman.json")" "10 5 ABC-#### the bot True"
+check "pr-size: a review bot replaces it" "$(grep -c 'One backlog item, one PR, split by meaning' "$opt/CLAUDE.md")" 0
+check "pr-size: exactly one of the two rules with the bot" "$(grep -c 'Batch work into bigger PRs' "$opt/CLAUDE.md")" 1
+contains "pr-size: the batching rule names its condition" "$sect" "this rule applies only while \`reviewBot\` is set, otherwise the small-PR rule does"
 check "optional on: no placeholder left" "$(grep -c '{{' "$opt/CLAUDE.md" "$opt"/.claude/agents/*.md | grep -vc ':0$')" 0
 contains "optional on: a rerun changes nothing" "$(oinit)" "0 created, 0 updated"
 check "pr gate: a resume above the limit is refused" "$(oinit --pr-gate 5:9 2>&1 | grep -c 'must be between 1 and the limit')" 1
@@ -519,5 +523,28 @@ check "optional off again: gate keys gone" "$(python3 -c 'import json,sys; d=jso
 check "optional off again: no optional rule" "$(grep -c 'open PRs, again only below\|Batch work into bigger PRs\|One tracker item per agent session\|demo-designer' "$opt/CLAUDE.md")" 0
 check "optional off again: the designer file stays" "$(test -e "$opt/.claude/agents/demo-designer.md" && echo yes || echo no)" yes
 check "optional off again: engineer as before" "$(cat "$opt/.claude/agents/demo-engineer.md")" "$eng"
+
+# 18. The PR-size rule (0.7.0): used while no review bot is set, configured by `prSize` and `--pr-size`,
+# never written beside the batching rule, and kept when its CLAUDE.md section was edited.
+size=$(make_repo)
+trap 'rm -rf "$repo" "$repo-wt" "${dry:-}" "$opt" "$size"' EXIT
+sinit() { python3 "$INIT" --repo "$size" --owner Sam --slug demo "$@"; }
+sinit --pr-size 250:8 >/dev/null
+check "pr-size flag: round-trips into foreman.json" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["prSize"])' "$size/.claude/foreman.json")" "{'lines': 250, 'files': 8}"
+contains "pr-size flag: the rule carries the configured numbers" "$(cat "$size/CLAUDE.md")" "about 250 changed lines and 8 authored files"
+check "pr-size flag: no batching rule" "$(grep -c 'Batch work into bigger PRs' "$size/CLAUDE.md")" 0
+check "pr-size flag: a malformed value is refused" "$(sinit --pr-size 250 2>&1 | grep -c 'must be LINES:FILES')" 1
+check "pr-size flag: a rerun without it keeps the numbers" "$(sinit >/dev/null; grep -c 'about 250 changed lines and 8 authored files' "$size/CLAUDE.md")" 1
+sinit --review-bot 'the bot' >/dev/null
+check "pr-size: with a bot, the rule is gone and the setting stays" "$(grep -c 'One backlog item, one PR' "$size/CLAUDE.md") $(python3 -c 'import json,sys; print("prSize" in json.load(open(sys.argv[1])))' "$size/.claude/foreman.json")" "0 True"
+sinit --review-bot '' --pr-size off >/dev/null
+contains "pr-size off: back to the defaults" "$(cat "$size/CLAUDE.md")" "about 400 changed lines and 15 authored files"
+check "pr-size off: key gone" "$(python3 -c 'import json,sys; print("prSize" in json.load(open(sys.argv[1])))' "$size/.claude/foreman.json")" "False"
+# An edited CLAUDE.md section is kept: the new rule waits in init-pending.
+sed -i.bak 's/about 400 changed lines/about 999 changed lines/' "$size/CLAUDE.md" && rm "$size/CLAUDE.md.bak"
+out=$(sinit --pr-size 300:10)
+contains "pr-size: an edited section is kept" "$out" "kept      CLAUDE.md"
+contains "pr-size: the edit is still there" "$(cat "$size/CLAUDE.md")" "about 999 changed lines"
+contains "pr-size: the new numbers wait in init-pending" "$(cat "$size/tmp/ops/init-pending/CLAUDE.md.foreman-section.md")" "about 300 changed lines and 10 authored files"
 
 exit $fail
