@@ -537,9 +537,19 @@ check "pr-size flag: a malformed value is refused" "$(sinit --pr-size 250 2>&1 |
 check "pr-size flag: a rerun without it keeps the numbers" "$(sinit >/dev/null; grep -c 'about 250 changed lines and 8 authored files' "$size/CLAUDE.md")" 1
 sinit --review-bot 'the bot' >/dev/null
 check "pr-size: with a bot, the rule is gone and the setting stays" "$(grep -c 'One backlog item, one PR' "$size/CLAUDE.md") $(python3 -c 'import json,sys; print("prSize" in json.load(open(sys.argv[1])))' "$size/.claude/foreman.json")" "0 True"
-sinit --review-bot '' --pr-size off >/dev/null
-contains "pr-size off: back to the defaults" "$(cat "$size/CLAUDE.md")" "about 400 changed lines and 15 authored files"
-check "pr-size off: key gone" "$(python3 -c 'import json,sys; print("prSize" in json.load(open(sys.argv[1])))' "$size/.claude/foreman.json")" "False"
+sinit --review-bot '' --pr-size default >/dev/null
+contains "pr-size default: back to the defaults" "$(cat "$size/CLAUDE.md")" "about 400 changed lines and 15 authored files"
+check "pr-size default: key gone" "$(python3 -c 'import json,sys; print("prSize" in json.load(open(sys.argv[1])))' "$size/.claude/foreman.json")" "False"
+# "off" and "0" are refused, not read as the defaults: the rule follows reviewBot.
+sinit --pr-size 250:8 >/dev/null; before=$(cat "$size/.claude/foreman.json")
+for v in off 0; do
+  out=$(sinit --pr-size "$v" 2>&1); rc=$?
+  check "pr-size $v: exits non-zero" "$([ "$rc" -ne 0 ] && echo yes || echo no)" yes
+  contains "pr-size $v: says why" "$out" "cannot be switched off on its own"
+  check "pr-size $v: foreman.json unchanged" "$(cat "$size/.claude/foreman.json")" "$before"
+done
+sinit --pr-size default >/dev/null
+check "pr-size default: key removed, rule emitted with 400/15" "$(python3 -c 'import json,sys; print("prSize" in json.load(open(sys.argv[1])))' "$size/.claude/foreman.json") $(grep -c 'about 400 changed lines and 15 authored files' "$size/CLAUDE.md")" "False 1"
 # An edited CLAUDE.md section is kept: the new rule waits in init-pending.
 sed -i.bak 's/about 400 changed lines/about 999 changed lines/' "$size/CLAUDE.md" && rm "$size/CLAUDE.md.bak"
 out=$(sinit --pr-size 300:10)

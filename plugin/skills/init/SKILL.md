@@ -32,7 +32,7 @@ From its `config`, propose these and ask the user once (AskUserQuestion, recomme
 | Who merges a green PR: each agent its own, or the lead (pick `lead` where a review bot or a person gates merges) | `--merge-by agent` / `--merge-by lead` | agent |
 | Merge method (`squash` or `rebase` where a ruleset allows only that) | `--merge-method merge` / `squash` / `rebase` | merge |
 | Open-PR gate: no new work at LIMIT open PRs, again only below RESUME (where reviews, not agents, are the bottleneck) | `--pr-gate 10:5`; `--pr-gate off` | none |
-| PR size guideline, used when no review bot is set: one backlog item, one PR, at most LINES changed lines and FILES authored files (default 400:15) | `--pr-size 400:15`; `--pr-size off` for the defaults | none |
+| PR size guideline, used when no review bot is set: one backlog item, one PR, at most LINES changed lines and FILES authored files (default 400:15) | `--pr-size 400:15`; `--pr-size default` for the defaults | none |
 | A review bot with a rate limit (its name): the rules then batch work into bigger PRs, and agents leave its commands to the lead | `--review-bot <name>`; `--review-bot ""` | none |
 | One tracker item per agent session (the key pattern, `ABC-####`): the lead creates it before the start, agents carry it in commits and the PR | `--tracker <pattern>`; `--tracker ""` | none |
 | A fourth agent tier, designer (Opus): mockups and design documents, never app code | `--designer` / `--no-designer` | off |

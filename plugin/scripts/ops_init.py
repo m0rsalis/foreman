@@ -6,7 +6,7 @@
                 [--lanes core:1:src/core+docs,ui:2,flex:1] [--agents-account | --no-agents-account]
                 [--main-branch NAME] [--no-main-check] [--usage] [--compact-window TOKENS]
                 [--merge-by agent|lead] [--merge-method merge|squash|rebase]
-                [--pr-gate LIMIT[:RESUME]] [--pr-size LINES:FILES] [--tracker PATTERN] [--review-bot NAME]
+                [--pr-gate LIMIT[:RESUME]] [--pr-size LINES:FILES|default] [--tracker PATTERN] [--review-bot NAME]
                 [--designer | --no-designer] [--tools-dir DIR] [--force PATH ...] [--dry-run] [--json]
 
 Writes, in the checkout that holds PATH (default: the current directory):
@@ -478,7 +478,8 @@ def parse_pr_size(text):
     """`400:15` -> (400, 15): the guideline for one PR, in changed lines and authored files."""
     m = re.match(r"^\s*(\d+)\s*:\s*(\d+)\s*$", text or "")
     if not m or int(m.group(1)) <= 0 or int(m.group(2)) <= 0:
-        raise SystemExit(f"ops_init: --pr-size {text!r} must be LINES:FILES, positive integers")
+        raise SystemExit(f"ops_init: --pr-size {text!r} must be LINES:FILES (positive integers) or "
+                         f"'default'; the rule follows `reviewBot` and cannot be switched off on its own")
     return int(m.group(1)), int(m.group(2))
 
 
@@ -658,7 +659,7 @@ def main(argv=None):
         else:
             config["openPrLimit"], config["openPrResume"] = parse_pr_gate(a.pr_gate)
     if a.pr_size is not None:
-        if a.pr_size.strip() in ("", "0", "off"):
+        if a.pr_size.strip() in ("", "default"):
             config.pop("prSize", None)
         else:
             config["prSize"] = dict(zip(("lines", "files"), parse_pr_size(a.pr_size)))
